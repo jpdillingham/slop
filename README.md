@@ -1,6 +1,6 @@
 # slop
 
-HTML pages served by GitHub Pages: http://dillingham.ws/slop/
+HTML pages served by GitHub Pages: https://jpdillingham.github.io/slop/
 
 ## Add a page
 
