@@ -1,6 +1,6 @@
 # slop
 
-A GitHub Pages site of standalone HTML pages, maintained by Claude. The user drops pages in; you list them and give each one a thumbnail. GitHub Pages serves the repo root as is, with no build step.
+A GitHub Pages site of standalone HTML pages, maintained by Claude. The user drops pages in; you list them and give each one a thumbnail. `.github/workflows/static.yml` publishes `index.html`, `pages.json`, `pages/` and `thumbs/` to GitHub Pages as they are. Anything else at the root is not served unless you add it to that workflow.
 
 - `pages/`: the pages. Either `pages/<name>.html`, or `pages/<name>/index.html` with its assets beside it.
 - `thumbs/`: one thumbnail per page, 1280x800 PNG.
@@ -45,4 +45,4 @@ Don't change a page's content unless asked. Don't edit `index.html` to add a pag
 
 ## Publishing
 
-Pushing the default branch deploys the site. Commit each page with its thumbnail and `pages.json` entry. Push when the user asks to publish.
+Pushing `master` deploys the site to https://jpdillingham.github.io/slop/ through GitHub Actions. Commit each page with its thumbnail and `pages.json` entry. Push when the user asks to publish.
