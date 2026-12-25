@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>slop</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#eef0ea, #171a17);
+    --ink: light-dark(#1c211c, #e6eae3);
+    --dim: light-dark(#5b645b, #98a297);
+    --line: light-dark(#c9cfc4, #353b35);
+    --hot: light-dark(#b8361b, #ff8a66);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+  header, main { max-width: 1200px; margin: auto; padding-inline: 24px; }
+  header { padding-block: 48px 28px; }
+  h1 { margin: 0; font-size: 56px; line-height: 1; letter-spacing: -.04em; }
+  main { padding-bottom: 72px; }
+  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 36px 28px;
+       grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); }
+  a { display: block; color: inherit; text-decoration: none; }
+  img { display: block; width: 100%; height: auto; aspect-ratio: 8 / 5; object-fit: cover;
+        object-position: top; background: var(--line); border: 1px solid var(--line); border-radius: 4px; }
+  h2 { margin: 12px 0 0; font-size: 18px; line-height: 1.3; overflow-wrap: anywhere; }
+  p { margin: 4px 0 0; color: var(--dim); }
+  time { display: block; margin-top: 4px; font-size: 14px; color: var(--dim); }
+  a:hover h2 { color: var(--hot); text-decoration: underline; }
+  a:hover img { border-color: var(--hot); }
+  a:focus-visible { outline: 3px solid var(--hot); outline-offset: 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header><h1>slop</h1></header>
+<main>
+  <ul id="pages"></ul>
+  <p id="status" role="status">Loading pages…</p>
+</main>
+<script type="module">
+  // Everything shown here comes from pages.json. Adding a page never requires editing this file.
+  const list = document.getElementById('pages');
+  const status = document.getElementById('status');
+  const el = (tag, props) => Object.assign(document.createElement(tag), props);
+
+  try {
+    const res = await fetch('pages.json', { cache: 'no-cache' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const pages = await res.json();
+    pages.sort((a, b) => b.added.localeCompare(a.added) || a.title.localeCompare(b.title));
+
+    for (const page of pages) {
+      const link = el('a', { href: page.path });
+      const img = el('img', { alt: '', loading: 'lazy', width: 1280, height: 800 });
+      img.src = page.thumb;
+      link.append(img, el('h2', { textContent: page.title }));
+      if (page.description) link.append(el('p', { textContent: page.description }));
+      link.append(el('time', { dateTime: page.added, textContent: page.added }));
+      const item = el('li');
+      item.append(link);
+      list.append(item);
+    }
+    status.textContent = pages.length ? '' : 'No pages yet.';
+  } catch (err) {
+    status.textContent = `Could not load the page list (${err.message}).`;
+  }
+</script>
+</body>
+</html>

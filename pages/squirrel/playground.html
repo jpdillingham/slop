@@ -1,0 +1,1219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Squirrel playground</title>
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@500;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--cream:#fff4dc;--ink:#2a1a10;--rust:#d9622b}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#6d4a2e;color:var(--cream);font:500 16px/1.45 Figtree,system-ui,sans-serif}
+canvas#view{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none}
+#hud{position:fixed;inset:0;pointer-events:none;text-shadow:0 1px 3px #0009}
+#count{position:absolute;top:16px;left:20px;font-weight:800;font-size:22px}
+#gait{position:absolute;top:16px;right:20px;font-weight:700;text-align:right}
+#hint{position:absolute;bottom:22px;left:50%;transform:translateX(-50%);width:min(92vw,720px);text-align:center;font-weight:700;transition:opacity .4s}
+#cross{position:absolute;left:50%;top:50%;width:8px;height:8px;margin:-4px;border-radius:50%;background:var(--cream);box-shadow:0 0 0 2px #0006;opacity:0}
+#start{position:fixed;inset:0;display:flex;align-items:flex-end;justify-content:flex-start;padding:clamp(16px,5vw,64px);background:linear-gradient(75deg,#2a1a10e6 0,#2a1a1099 38%,#2a1a1000 68%)}
+#start>div{max-width:430px}
+h1{font-size:clamp(34px,6vw,52px);line-height:1.05;font-weight:800;margin:0 0 12px}
+#start p{margin:0 0 18px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0 0 24px;font-size:15px}
+dt{font-weight:800}dd{margin:0}
+button{font:800 18px Figtree,system-ui,sans-serif;border:0;border-radius:10px;padding:13px 26px;min-height:48px;color:#fff;background:#b84a18;cursor:pointer}
+button:hover{background:#d0571f}button:focus-visible{outline:3px solid var(--cream);outline-offset:3px}
+.touch{display:none}
+@media(pointer:coarse){.touch{display:block;position:fixed;pointer-events:auto;bottom:28px;width:84px;height:84px;border-radius:50%;padding:0;background:#b84a18cc;touch-action:none;user-select:none;-webkit-user-select:none}#bJump{right:22px}#bAim{right:120px;background:#2a1a10cc}#hint{bottom:128px}.keys{display:none}}
+@media(max-height:620px){dl{font-size:14px;gap:2px 14px;margin-bottom:14px}#start p{margin-bottom:10px}h1{font-size:32px}}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="view" tabindex="0" aria-label="Squirrel playground game view"></canvas>
+<div id="hud" hidden>
+  <div id="count"></div><div id="gait"></div><div id="hint" role="status"></div><div id="cross"></div>
+  <button class="touch" id="bAim">Aim</button><button class="touch" id="bJump">Jump</button>
+</div>
+<div id="start"><div>
+  <h1>Squirrel playground</h1>
+  <p id="msg">Loading the squirrel…</p>
+  <dl class="keys">
+    <dt>WASD or arrows</dt><dd>Move</dd>
+    <dt>Mouse</dt><dd>Swing the camera (Q and E also turn it, wheel zooms)</dd>
+    <dt>Space</dt><dd>Jump. Hold it for more height</dd>
+    <dt>Right mouse or F</dt><dd>Hold to aim a long leap, release to go</dd>
+    <dt>Shift / C</dt><dd>Sprint / creep</dd>
+    <dt>Bark and cork</dt><dd>Run into them to climb</dd>
+    <dt>T / R / M</dt><dd>Slow motion / restart / sound</dd>
+  </dl>
+  <button id="play" hidden>Play</button>
+</div></div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js';
+
+// Units are decimetres: 1 unit = 10 cm. A grey squirrel is about 2.5 units from nose to rump.
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const mix = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const ease = (rate, dt) => 1 - Math.exp(-rate * dt); // frame-rate independent blend factor
+const X_AXIS = V(1, 0, 0), Y_AXIS = V(0, 1, 0), Z_AXIS = V(0, 0, 1);
+function makeRandom(seed) {
+  let s = seed;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+}
+const rnd = makeRandom(7);
+
+// ───────────────────────── Renderer, light, sky reflections ─────────────────────────
+const canvas = document.getElementById('view');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8a6748);
+scene.fog = new THREE.Fog(0xb08a62, 70, 210);
+const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 320);
+
+// A small light box supplies reflections, so the eyes show a bright window.
+{
+  const box = new THREE.Scene();
+  const panel = (color, power, w, h, p) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(power), side: THREE.DoubleSide }));
+    m.position.copy(p); m.lookAt(0, 0, 0); box.add(m);
+  };
+  box.add(new THREE.Mesh(new THREE.BoxGeometry(20, 12, 20), new THREE.MeshBasicMaterial({ color: 0x6b513b, side: THREE.BackSide })));
+  panel(0xfff2d8, 9, 5, 5, V(8, 4, 3));
+  panel(0xcfe4ff, 5, 4, 4, V(-8, 4, 4));
+  panel(0xfff0dd, 1.6, 14, 14, V(0, 5.8, 0.01));
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(box, 0.02).texture;
+  scene.environmentIntensity = 0.55;
+}
+scene.add(new THREE.HemisphereLight(0xfff0d8, 0x7a5233, 0.75));
+const SUN_DIR = V(0.62, 1, 0.42).normalize();
+const sun = new THREE.DirectionalLight(0xffe2b4, 3.1);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -26, right: 26, top: 26, bottom: -26, near: 1, far: 140 });
+sun.shadow.bias = -0.0006; sun.shadow.normalBias = 0.05; sun.shadow.radius = 3;
+scene.add(sun, sun.target);
+
+// ───────────────────────── Painted textures ─────────────────────────
+function paint(w, h, draw, repeat = true) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  if (repeat) t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+const speckle = (g, w, h, n, dark, light, size = 2) => {
+  for (let i = 0; i < n; i++) { g.fillStyle = rnd() < 0.5 ? dark : light; g.fillRect(rnd() * w, rnd() * h, rnd() * size + 0.5, rnd() * size + 0.5); }
+};
+function woodTexture(base, planks) {
+  return paint(512, 512, (g, w, h) => {
+    g.fillStyle = base; g.fillRect(0, 0, w, h);
+    const pw = w / planks;
+    for (let p = 0; p < planks; p++) {
+      g.save(); g.beginPath(); g.rect(p * pw, 0, pw, h); g.clip();
+      g.fillStyle = `rgba(${rnd() < 0.5 ? '30,12,0' : '255,220,170'},${rnd() * 0.16})`; g.fillRect(p * pw, 0, pw, h);
+      const knot = h * (0.32 + rnd() * 0.36); // Away from the edges, so the texture tiles.
+      for (let i = 0; i < 46; i++) {
+        const x0 = p * pw + rnd() * pw, bend = (rnd() - 0.5) * 16;
+        g.strokeStyle = `rgba(60,28,8,${0.05 + rnd() * 0.16})`; g.lineWidth = 0.5 + rnd() * 2;
+        g.beginPath();
+        for (let y = -8; y <= h + 8; y += 16) g.lineTo(x0 + Math.sin((y / h) * Math.PI * 2) * 5 + bend * Math.exp(-(((y - knot) / 44) ** 2)), y);
+        g.stroke();
+      }
+      g.restore();
+      if (planks > 1) { g.fillStyle = 'rgba(25,10,2,.75)'; g.fillRect(p * pw, 0, 3, h); }
+    }
+    speckle(g, w, h, 2500, 'rgba(40,18,4,.12)', 'rgba(255,230,190,.10)');
+  });
+}
+const floorTex = woodTexture('#a8764a', 5), plankTex = woodTexture('#c1935f', 1), darkWoodTex = woodTexture('#7c5030', 1), wallTex = woodTexture('#b98d60', 4);
+const barkTex = paint(512, 512, (g, w, h) => {
+  g.fillStyle = '#6a5140'; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 520; i++) {
+    const x = rnd() * w, y = rnd() * h, l = 30 + rnd() * 90;
+    g.strokeStyle = rnd() < 0.55 ? `rgba(28,17,10,${0.3 + rnd() * 0.5})` : `rgba(176,146,116,${0.15 + rnd() * 0.3})`;
+    g.lineWidth = 1 + rnd() * 6;
+    const bend = (rnd() - 0.5) * 30, lean = (rnd() - 0.5) * 16; // Both copies use the same shape, so the texture tiles.
+    for (const dy of [-h, 0]) { g.beginPath(); g.moveTo(x, y + dy); g.quadraticCurveTo(x + bend, y + dy + l / 2, x + lean, y + dy + l); g.stroke(); }
+  }
+});
+const corkTex = paint(256, 256, (g, w, h) => { g.fillStyle = '#b07a45'; g.fillRect(0, 0, w, h); speckle(g, w, h, 5200, 'rgba(70,36,12,.5)', 'rgba(230,180,120,.45)', 7); });
+function cardboardTexture(label) {
+  return paint(512, 512, (g, w, h) => {
+    g.fillStyle = '#c4935c'; g.fillRect(0, 0, w, h);
+    for (let y = 0; y < h; y += 5) { g.fillStyle = `rgba(90,52,20,${0.03 + rnd() * 0.05})`; g.fillRect(0, y, w, 2); }
+    speckle(g, w, h, 1600, 'rgba(80,45,15,.18)', 'rgba(255,225,180,.16)', 3);
+    g.fillStyle = 'rgba(232,206,160,.62)'; g.fillRect(w / 2 - 34, 0, 68, h);
+    g.strokeStyle = 'rgba(70,38,12,.5)'; g.lineWidth = 9; g.strokeRect(0, 0, w, h);
+    if (label) {
+      g.fillStyle = 'rgba(64,32,14,.86)'; g.font = '800 64px Figtree, Arial, sans-serif'; g.textAlign = 'center';
+      g.fillText(label, w / 2, h * 0.8, w * 0.86);
+    }
+  }, false);
+}
+const material = (map, extra = {}) => new THREE.MeshStandardMaterial({ map, roughness: 0.85, ...extra });
+const MAT = {
+  floor: material(floorTex, { roughness: 0.62 }), wall: material(wallTex), plank: material(plankTex), dark: material(darkWoodTex),
+  bark: material(barkTex, { bumpMap: barkTex, bumpScale: 5, roughness: 1 }), cork: material(corkTex, { bumpMap: corkTex, bumpScale: 2, roughness: 1 }),
+  metal: new THREE.MeshStandardMaterial({ color: 0x3f6b5c, roughness: 0.42, metalness: 0.5 }),
+  rope: new THREE.MeshStandardMaterial({ color: 0xcaa66e, roughness: 1 }),
+};
+const CARD = ['WALNUTS', 'FRAGILE', 'THIS WAY UP', 'BIRD SEED', ''].map((t) => material(cardboardTexture(t)));
+const CARD_TOP = CARD[4];
+
+// ───────────────────────── Colliders: oriented boxes and cylinders ─────────────────────────
+const colliders = [];
+function addCollider(kind, position, quaternion, size, flags) {
+  const c = {
+    kind, pos: position.clone(), quat: quaternion.clone(), inv: quaternion.clone().invert(), size, // box: half extents. cyl: (radius, half height)
+    bound: kind === 'box' ? size.length() : Math.hypot(size.x, size.y), shift: V(), camera: true, ...flags,
+  };
+  colliders.push(c);
+  return c;
+}
+const local = (c, p) => p.clone().sub(c.pos).applyQuaternion(c.inv);
+
+/** Nearest surface point, outward normal and signed distance (negative inside). */
+function closest(c, p) {
+  const q = local(c, p); const n = V(); let out, dist;
+  if (c.kind === 'box') {
+    const s = c.size;
+    out = V(clamp(q.x, -s.x, s.x), clamp(q.y, -s.y, s.y), clamp(q.z, -s.z, s.z));
+    dist = out.distanceTo(q);
+    if (dist > 1e-5) n.subVectors(q, out).divideScalar(dist);
+    else {
+      const gap = [s.x - Math.abs(q.x), s.y - Math.abs(q.y), s.z - Math.abs(q.z)];
+      const axis = gap.indexOf(Math.min(...gap)); const side = Math.sign(q.getComponent(axis)) || 1;
+      n.setComponent(axis, side); out.setComponent(axis, side * s.getComponent(axis)); dist = -gap[axis];
+    }
+  } else {
+    const r = Math.hypot(q.x, q.z) || 1e-6, R = c.size.x, H = c.size.y;
+    const ux = q.x / r, uz = q.z / r;
+    if (r < R && Math.abs(q.y) < H) {
+      if (R - r < H - Math.abs(q.y)) { n.set(ux, 0, uz); out = V(ux * R, q.y, uz * R); dist = r - R; }
+      else { const side = Math.sign(q.y) || 1; n.set(0, side, 0); out = V(q.x, side * H, q.z); dist = Math.abs(q.y) - H; }
+    } else {
+      const k = Math.min(r, R); out = V(ux * k, clamp(q.y, -H, H), uz * k);
+      dist = out.distanceTo(q); n.subVectors(q, out).divideScalar(dist || 1);
+    }
+  }
+  return { point: out.applyQuaternion(c.quat).add(c.pos), normal: n.applyQuaternion(c.quat), dist };
+}
+
+function rayCollider(c, origin, dir, max) {
+  const mx = c.pos.x - origin.x, my = c.pos.y - origin.y, mz = c.pos.z - origin.z;
+  const along = mx * dir.x + my * dir.y + mz * dir.z;
+  if (along < -c.bound || along > max + c.bound || mx * mx + my * my + mz * mz - along * along > c.bound * c.bound) return null;
+  const o = local(c, origin), d = dir.clone().applyQuaternion(c.inv); const n = V();
+  if (c.kind === 'box') {
+    let near = -Infinity, far = Infinity, axis = 0;
+    for (let i = 0; i < 3; i++) {
+      const oi = o.getComponent(i), di = d.getComponent(i), s = c.size.getComponent(i);
+      if (Math.abs(di) < 1e-8) { if (Math.abs(oi) > s) return null; continue; }
+      const a = (-s - oi) / di, b = (s - oi) / di;
+      if (Math.min(a, b) > near) { near = Math.min(a, b); axis = i; }
+      far = Math.min(far, Math.max(a, b));
+    }
+    if (near > far || near < 0 || near > max) return null;
+    n.setComponent(axis, -Math.sign(d.getComponent(axis)));
+    return { t: near, normal: n.applyQuaternion(c.quat), collider: c };
+  }
+  const R = c.size.x, H = c.size.y; let best = Infinity;
+  const a = d.x * d.x + d.z * d.z, b = o.x * d.x + o.z * d.z, k = o.x * o.x + o.z * o.z - R * R;
+  if (k < 0 && Math.abs(o.y) < H) return null;
+  const disc = b * b - a * k;
+  if (a > 1e-8 && disc >= 0) { const t = (-b - Math.sqrt(disc)) / a; if (t >= 0 && Math.abs(o.y + d.y * t) <= H) { best = t; n.set(o.x + d.x * t, 0, o.z + d.z * t).normalize(); } }
+  if (Math.abs(d.y) > 1e-8) {
+    const side = -Math.sign(d.y), t = (side * H - o.y) / d.y;
+    if (t >= 0 && t < best && Math.hypot(o.x + d.x * t, o.z + d.z * t) <= R) { best = t; n.set(0, side, 0); }
+  }
+  return best <= max ? { t: best, normal: n.applyQuaternion(c.quat), collider: c } : null;
+}
+function raycast(origin, dir, max, filter) {
+  let hit = null;
+  for (const c of colliders) {
+    if (filter && !filter(c)) continue;
+    const h = rayCollider(c, origin, dir, hit ? hit.t : max);
+    if (h) hit = h;
+  }
+  if (hit) hit.point = origin.clone().addScaledVector(dir, hit.t);
+  return hit;
+}
+const DOWN = V(0, -1, 0);
+
+// ───────────────────────── The loft ─────────────────────────
+const ROOM = { x: 60, z: 45, h: 50 };
+/** Scale box UVs to world size, so wood grain keeps one scale on every object. */
+function worldUV(geo, w, h, d, scale) {
+  const uv = geo.attributes.uv, face = [[d, h], [d, h], [w, d], [w, d], [w, h], [w, h]];
+  for (let i = 0; i < uv.count; i++) { const [a, b] = face[i >> 2]; uv.setXY(i, uv.getX(i) * a / scale, uv.getY(i) * b / scale); }
+  return geo;
+}
+function addBox(x, y, z, w, h, d, mat, o = {}) {
+  const card = CARD.includes(mat);
+  const geo = new THREE.BoxGeometry(w, h, d);
+  const mesh = new THREE.Mesh(card ? geo : worldUV(geo, w, h, d, o.uv ?? 12), card ? [mat, mat, CARD_TOP, CARD_TOP, mat, mat] : mat);
+  mesh.position.set(x, y + h / 2, z); mesh.rotation.set(o.rx ?? 0, o.ry ?? 0, o.rz ?? 0, 'YXZ');
+  mesh.castShadow = o.cast ?? true; mesh.receiveShadow = true; scene.add(mesh);
+  if (o.solid === false) return mesh;
+  mesh.userData.collider = addCollider('box', mesh.position, mesh.quaternion, V(w / 2, h / 2, d / 2), o.flags);
+  return mesh;
+}
+function addCylinder(a, b, r, mat, o = {}) {
+  const axis = b.clone().sub(a), h = axis.length();
+  const geo = new THREE.CylinderGeometry(o.r2 ?? r, r, h, 28, 1);
+  const uv = geo.attributes.uv, wraps = Math.max(1, Math.round(r * 6.28 / 10));
+  for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * wraps, uv.getY(i) * Math.max(1, h / 10));
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.copy(a).addScaledVector(axis, 0.5); mesh.quaternion.setFromUnitVectors(Y_AXIS, axis.normalize());
+  mesh.castShadow = mesh.receiveShadow = true; scene.add(mesh);
+  if (o.solid === false) return mesh;
+  mesh.userData.collider = addCollider('cyl', mesh.position, mesh.quaternion, V(r, h / 2, 0), o.flags);
+  return mesh;
+}
+const CLIMB = { climb: true }, NARROW = { narrow: true };
+
+addBox(0, -4, 0, 128, 4, 98, MAT.floor, { uv: 26, cast: false });
+for (const [x, z, w, d] of [[0, -ROOM.z - 1, 128, 2], [0, ROOM.z + 1, 128, 2], [-ROOM.x - 1, 0, 2, 94], [ROOM.x + 1, 0, 2, 94]]) {
+  addBox(x, 0, z, w, ROOM.h, d, MAT.wall, { uv: 26, cast: false });
+  addBox(x - Math.sign(x) * 1.2, 0, z - Math.sign(z) * 1.2, w, 2.2, d, MAT.dark, { solid: false, cast: false });
+}
+addBox(0, ROOM.h, 0, 128, 2, 98, MAT.dark, { cast: false, solid: false, uv: 30 });
+for (const x of [-40, -13, 14, 41]) addBox(x, ROOM.h - 4, 0, 3, 4, 90, MAT.dark, { cast: false, flags: { camera: false } });
+
+// Painted windows. They are pictures only, because the sun light has its own direction.
+const outdoors = paint(512, 512, (g, w, h) => {
+  const sky = g.createLinearGradient(0, 0, 0, h); sky.addColorStop(0, '#a9d4ef'); sky.addColorStop(0.55, '#f7efce'); sky.addColorStop(1, '#cfd58b');
+  g.fillStyle = sky; g.fillRect(0, 0, w, h);
+  for (let i = 0; i < 520; i++) { const y = h * (0.42 + rnd() * 0.58); g.fillStyle = `hsla(${62 + rnd() * 48},${38 + rnd() * 25}%,${38 + rnd() * 34}%,.5)`; g.beginPath(); g.arc(rnd() * w, y, 10 + rnd() * 34, 0, 7); g.fill(); }
+  g.fillStyle = '#5a4434'; for (const x of [90, 330, 440]) g.fillRect(x, h * 0.25, 13, h * 0.7);
+  for (let i = 0; i < 240; i++) { g.fillStyle = `hsla(${55 + rnd() * 50},50%,${45 + rnd() * 25}%,.6)`; g.beginPath(); g.arc([95, 337, 446][i % 3] + (rnd() - 0.5) * 150, h * (0.12 + rnd() * 0.34), 7 + rnd() * 22, 0, 7); g.fill(); }
+}, false);
+function addWindow(p, ry, w, h) {
+  const g = new THREE.Group(); g.position.copy(p); g.rotation.y = ry;
+  g.add(new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: outdoors, color: new THREE.Color(1.5, 1.45, 1.3), fog: false })));
+  const bar = (x, y, bw, bh) => { const m = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, 1), MAT.plank); m.position.set(x, y, 0.4); g.add(m); };
+  bar(0, h / 2, w + 3, 1.6); bar(0, -h / 2, w + 5, 1.8); bar(-w / 2, 0, 1.6, h); bar(w / 2, 0, 1.6, h); bar(0, 0, 0.8, h); bar(0, 0, w, 0.8);
+  scene.add(g);
+}
+addWindow(V(ROOM.x - 0.05, 29, 12), -Math.PI / 2, 26, 24);
+addWindow(V(ROOM.x - 0.05, 29, -22), -Math.PI / 2, 26, 24);
+addWindow(V(36, 30, ROOM.z - 0.05), Math.PI, 28, 22);
+addWindow(V(-34, 32, -ROOM.z + 0.05), 0, 24, 20);
+
+// 1. Box stairs to the wall shelves
+addBox(-14, 0, 20, 8, 4, 8, CARD[0], { ry: 0.12 });
+addBox(-25, 0, 15, 9, 8, 9, CARD[1], { ry: -0.2 });
+addBox(-37, 0, 8, 11, 13, 11, CARD[2], { ry: 0.08 });
+addBox(-55, 17, 7, 10, 1, 26, MAT.plank);
+addBox(-55, 25, -24, 10, 1, 20, MAT.plank);
+for (const [y, z] of [[17, -3], [17, 17], [25, -31], [25, -17]]) addBox(-58, y - 4, z, 4, 4, 0.8, MAT.dark, { flags: { camera: false } });
+// 2. Two crates and a balance pole
+addBox(-34, 0, -32, 10, 15, 10, MAT.dark, { ry: 0.05 });
+addBox(-7, 0, -34, 8, 13, 8, CARD[3], { ry: -0.1 });
+addCylinder(V(-31, 15.35, -32), V(-6, 13.35, -34), 0.42, MAT.plank, { flags: { ...NARROW, camera: false } });
+// 3. Post hops
+for (const [x, z, h] of [[8, 14, 4], [15, 8, 6], [22, 13, 8], [29, 7, 10], [35, 13, 12]]) addCylinder(V(x, 0, z), V(x, h, z), 1.7, MAT.plank);
+// 4. Workbench
+addBox(49, 14, 6, 14, 1.2, 26, MAT.plank);
+for (const [x, z] of [[43.5, -5], [54.5, -5], [43.5, 17], [54.5, 17]]) addBox(x, 0, z, 1.6, 14, 1.6, MAT.dark);
+addBox(52, 15.2, 13, 6, 5, 6, CARD[4], { ry: 0.4 });
+// 5. Ramp and low crate
+addBox(44, 0, -32, 9, 7, 9, MAT.dark);
+{ const run = 15, rise = 7, len = Math.hypot(run, rise); addBox(44, rise / 2 - 0.45, -27.5 + run / 2, 4, 0.5, len, MAT.plank, { rx: Math.atan2(rise, run) }); }
+// 6. Climbing tree, with two branches
+addCylinder(V(20, 0, -26), V(20, 40, -26), 2.8, MAT.bark, { flags: CLIMB });
+addCylinder(V(19, 20, -25.5), V(6, 22.5, -22), 0.8, MAT.bark, { r2: 0.62, flags: { ...NARROW, camera: false } });
+addCylinder(V(20.5, 29, -25), V(27, 32, -13), 0.75, MAT.bark, { r2: 0.55, flags: { ...NARROW, camera: false } });
+addCylinder(V(20, -0.2, -26), V(20, 1.4, -26), 4, MAT.bark, { r2: 2.7, solid: false });
+// 7. Cork wall with a high shelf
+addBox(8, 0, -44, 12, 30, 2, MAT.cork, { uv: 9, flags: CLIMB });
+addBox(23, 29.4, -41.5, 18, 1, 7, MAT.plank);
+// 8. Crawl tunnel
+{
+  const x = -4, z = -2, len = 13, m = CARD[4];
+  addBox(x, 0, z - 2.1, len, 3, 0.3, m, { flags: { camera: false } }); addBox(x, 0, z + 2.1, len, 3, 0.3, m, { flags: { camera: false } });
+  addBox(x, 3, z, len, 0.3, 4.5, m, { flags: { camera: false } });
+}
+// 9. Floor clutter: logs and books to hop
+addBox(-20, 0, -8, 5, 0.7, 3.5, new THREE.MeshStandardMaterial({ color: 0x9c3b2a, roughness: 0.7 }), { ry: 0.5 });
+addBox(-20.3, 0.7, -8.2, 4.4, 0.6, 3.1, new THREE.MeshStandardMaterial({ color: 0x2f6070, roughness: 0.7 }), { ry: 0.2 });
+addCylinder(V(24, 0.9, 30), V(37, 0.9, 26), 0.95, MAT.bark, { flags: { camera: false } });
+addCylinder(V(-44, 1.2, 28), V(-30, 1.2, 33), 1.25, MAT.bark, { flags: { camera: false } });
+
+// 10. Hanging feeder. It is a pendulum that moves when the squirrel lands on it.
+const feeder = { anchor: V(-3, ROOM.h - 4, -13), length: 29, tilt: V(), rate: V(), group: new THREE.Group() };
+{
+  const g = feeder.group;
+  const part = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = m.receiveShadow = true; g.add(m); return m; };
+  part(new THREE.CylinderGeometry(3.4, 3.1, 0.5, 32), MAT.plank, 0, -0.25, 0);
+  part(new THREE.TorusGeometry(3.35, 0.16, 8, 40), MAT.metal, 0, 0.02, 0).rotation.x = Math.PI / 2;
+  part(new THREE.CylinderGeometry(0.85, 0.85, 3.6, 24, 1, true), new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.08, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false }), 0, 1.8, 0).castShadow = false;
+  part(new THREE.CylinderGeometry(0.76, 0.76, 2.5, 20), new THREE.MeshStandardMaterial({ map: corkTex, color: 0xd9b26a, roughness: 1 }), 0, 1.25, 0);
+  part(new THREE.ConeGeometry(1.9, 1.3, 32), MAT.metal, 0, 4.2, 0);
+  part(new THREE.CylinderGeometry(0.07, 0.07, 24.4, 8), MAT.rope, 0, 16.9, 0);
+  const seeds = new THREE.InstancedMesh(new THREE.SphereGeometry(0.1, 6, 5), new THREE.MeshStandardMaterial({ color: 0x4a3524, roughness: 0.7 }), 170);
+  const m4 = new THREE.Matrix4();
+  for (let i = 0; i < 170; i++) { const a = rnd() * 6.28, r = 0.95 + rnd() * 2; m4.makeRotationY(rnd() * 6).scale(V(0.7, 0.6, 1.5)).setPosition(Math.cos(a) * r, 0.05, Math.sin(a) * r); seeds.setMatrixAt(i, m4); }
+  g.add(seeds); scene.add(g);
+  const top = feeder.anchor.y - feeder.length;
+  feeder.plate = addCollider('cyl', V(feeder.anchor.x, top - 0.25, feeder.anchor.z), new THREE.Quaternion(), V(3.4, 0.25, 0), { camera: false });
+  feeder.tube = addCollider('cyl', V(feeder.anchor.x, top + 2.4, feeder.anchor.z), new THREE.Quaternion(), V(0.85, 2.4, 0), { camera: false });
+}
+function stepFeeder(dt, rider, riderPos) {
+  const { tilt, rate, plate, tube, anchor, length } = feeder;
+  if (rider) { // The rider pulls the plate toward its own side.
+    rate.x += (riderPos.x - plate.pos.x) * 0.012 * dt; rate.z += (riderPos.z - plate.pos.z) * 0.012 * dt;
+  }
+  rate.addScaledVector(tilt, -4.2 * dt).multiplyScalar(1 - 0.35 * dt); tilt.addScaledVector(rate, dt);
+  const next = V(anchor.x + Math.sin(tilt.x) * length, anchor.y - Math.cos(tilt.x) * Math.cos(tilt.z) * length, anchor.z + Math.sin(tilt.z) * length);
+  plate.shift.set(next.x, next.y - 0.25, next.z).sub(plate.pos); plate.pos.add(plate.shift); tube.pos.add(plate.shift);
+  feeder.group.position.copy(next); feeder.group.rotation.set(-tilt.z, 0, tilt.x);
+}
+
+// Acorns
+const acornParts = (() => {
+  const nut = new THREE.SphereGeometry(0.2, 18, 14); nut.scale(1, 1.3, 1);
+  const cap = new THREE.SphereGeometry(0.225, 18, 8, 0, 6.29, 0, 1.45); cap.translate(0, 0.07, 0);
+  const stem = new THREE.CylinderGeometry(0.02, 0.03, 0.12, 6); stem.translate(0, 0.34, 0);
+  return [[nut, new THREE.MeshStandardMaterial({ color: 0xb06a28, roughness: 0.32 })], [cap, new THREE.MeshStandardMaterial({ map: corkTex, color: 0x8a6a4a, roughness: 1 })], [stem, MAT.dark]];
+})();
+function makeAcorn() { const g = new THREE.Group(); for (const [geo, mat] of acornParts) { const m = new THREE.Mesh(geo, mat); m.castShadow = true; g.add(m); } return g; }
+const acorns = [[-14, 4, 20], [-25, 8, 15], [-55, 18, 16], [-55, 26, -30], [-20, 14.9, -32.9], [-4, 0, -2], [22, 8, 13], [35, 12, 13], [50, 15.2, 2], [44, 7, -32], [8, 22.9, -22.6], [26, 32.3, -14.8], [26, 30.4, -41.5], [52, 20.2, 13], [20, 40, -26]]
+  .map(([x, y, z]) => { const mesh = makeAcorn(); mesh.scale.setScalar(1.5); scene.add(mesh); return { home: V(x, y + 0.7, z), mesh, taken: false }; });
+{ // One acorn rides on the feeder.
+  const mesh = makeAcorn(); mesh.scale.setScalar(1.5); scene.add(mesh); acorns.push({ home: V(2.1, 0.7, 0), mesh, taken: false, onFeeder: true });
+}
+// Dust in the light
+const dust = (() => {
+  const p = new Float32Array(420 * 3); for (let i = 0; i < 420; i++) p.set([(rnd() - 0.5) * 116, rnd() * 44, (rnd() - 0.5) * 86], i * 3);
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  const d = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffe9c0, size: 0.13, transparent: true, opacity: 0.55, depthWrite: false })); scene.add(d); return d;
+})();
+
+// ───────────────────────── Squirrel: bones ─────────────────────────
+// Bones are flat children of the scene. The animator writes each one in world space,
+// so planted feet and the tail simulation need no parent-space conversion.
+const TAIL_N = 10, TAIL_LEN = 0.25;
+const BIND = {
+  pelvis: V(0, 1.1, -0.62), spine1: V(0, 1.17, -0.25), spine2: V(0, 1.14, 0.12), chest: V(0, 1.05, 0.45), neck: V(0, 1.1, 0.76), head: V(0, 1.2, 0.95),
+};
+const LIMB = { hip: V(0.25, 1.0, -0.62), knee: V(0.33, 0.62, -0.42), ankle: V(0.33, 0.12, -0.6), ball: V(0.36, 0.05, -0.18), shoulder: V(0.2, 0.86, 0.5), elbow: V(0.25, 0.5, 0.38), wrist: V(0.23, 0.12, 0.47), palm: V(0.23, 0.05, 0.58) };
+const side = (v, s) => V(v.x * s, v.y, v.z);
+for (let i = 0; i < TAIL_N; i++) BIND['tail' + i] = V(0, 1.14, -0.9 - i * TAIL_LEN);
+for (const [t, s] of [['L', 1], ['R', -1]]) {
+  Object.assign(BIND, {
+    ['thigh' + t]: side(LIMB.hip, s), ['shin' + t]: side(LIMB.knee, s), ['foot' + t]: side(LIMB.ankle, s), ['toe' + t]: side(LIMB.ball, s),
+    ['uarm' + t]: side(LIMB.shoulder, s), ['farm' + t]: side(LIMB.elbow, s), ['hand' + t]: side(LIMB.wrist, s), ['ear' + t]: V(0.115 * s, 1.37, 0.98),
+  });
+}
+const BONE_NAMES = Object.keys(BIND), BONE_ID = Object.fromEntries(BONE_NAMES.map((n, i) => [n, i]));
+const bones = Object.fromEntries(BONE_NAMES.map((n) => { const b = new THREE.Bone(); b.name = n; b.position.copy(BIND[n]); scene.add(b); b.updateMatrixWorld(true); return [n, b]; }));
+const skeleton = new THREE.Skeleton(BONE_NAMES.map((n) => bones[n]));
+
+// ───────────────────────── Squirrel: sculpted distance field ─────────────────────────
+const LIMB_COAT = [0.33, 0.25, 0.17], TAWNY = [0.36, 0.205, 0.1], GREY = [0.27, 0.225, 0.175], CREAM = [0.78, 0.72, 0.62], PAW = [0.36, 0.27, 0.19], FACE = [0.33, 0.215, 0.125];
+// cap: tapered capsule a→b. ell: rotated ellipsoid. k: blend radius. comb: fur direction. fur: hair length.
+const prims = [];
+const cap = (a, b, r1, r2, bone, k, fur, comb, color, grizzle, sig = 0.05) => prims.push({ a, b, r1, r2, bone, k, fur, comb: comb.clone().normalize(), color, grizzle, sig });
+const ell = (c, r, bone, k, fur, comb, color, grizzle, rot = null, sig = 0.05) => prims.push({ c, r, bone, k, fur, comb: comb.clone().normalize(), color, grizzle, sig, inv: rot ? new THREE.Quaternion().setFromEuler(rot).invert() : null });
+const BACK = V(0, -0.15, -1);
+cap(V(0, 1.1, -0.9), BIND.pelvis, 0.17, 0.31, 'pelvis', 0.1, 0.12, BACK, GREY, 1, 0.09);
+cap(BIND.pelvis, V(0, 1.12, -0.25), 0.32, 0.325, 'pelvis', 0.1, 0.12, BACK, GREY, 1, 0.1);
+cap(V(0, 1.1, -0.25), V(0, 1.09, 0.12), 0.325, 0.3, 'spine1', 0.1, 0.115, BACK, GREY, 1, 0.1);
+cap(V(0, 1.09, 0.12), V(0, 1.03, 0.45), 0.3, 0.275, 'spine2', 0.1, 0.11, BACK, GREY, 1, 0.1);
+cap(V(0, 1.03, 0.45), V(0, 1.1, 0.76), 0.275, 0.19, 'chest', 0.1, 0.1, BACK, GREY, 1, 0.09);
+cap(V(0, 1.1, 0.74), V(0, 1.2, 0.98), 0.19, 0.17, 'neck', 0.09, 0.075, BACK, GREY, 0.9, 0.07);
+ell(V(0, 1.235, 1.05), V(0.178, 0.17, 0.235), 'head', 0.07, 0.038, BACK, FACE, 0.75);
+cap(V(0, 1.215, 1.17), V(0, 1.165, 1.4), 0.125, 0.062, 'head', 0.06, 0.02, BACK, FACE, 0.35);
+for (const s of [1, -1]) {
+  const t = s > 0 ? 'L' : 'R', at = (n) => side(LIMB[n], s), out = 0.3 * s;
+  ell(V(0.085 * s, 1.15, 1.17), V(0.085, 0.08, 0.13), 'head', 0.05, 0.034, BACK, FACE, 0.3);
+  ell(V(0.125 * s, 1.44, 0.965), V(0.07, 0.125, 0.032), 'ear' + t, 0.035, 0.022, V(0, 1, -0.2), TAWNY, 0.2, new THREE.Euler(-0.18, 0.55 * s, -0.3 * s), 0.035);
+  ell(V(0.235 * s, 0.93, -0.58), V(0.17, 0.25, 0.275), 'thigh' + t, 0.09, 0.09, V(out, -0.8, -0.6), GREY, 0.9, null, 0.075);
+  cap(at('hip'), at('knee'), 0.19, 0.105, 'thigh' + t, 0.08, 0.075, V(out, -0.9, -0.4), GREY, 0.8, 0.06);
+  cap(at('knee'), at('ankle'), 0.1, 0.055, 'shin' + t, 0.05, 0.045, V(0, -1, -0.5), LIMB_COAT, 0.7);
+  cap(at('ankle'), at('ball'), 0.055, 0.058, 'foot' + t, 0.035, 0.018, V(0, -0.2, 1), PAW, 0.5);
+  ell(side(LIMB.shoulder, s).add(V(-0.02 * s, 0.03, 0)), V(0.12, 0.2, 0.16), 'uarm' + t, 0.08, 0.07, V(out, -0.9, -0.4), GREY, 0.9, null, 0.075);
+  cap(at('shoulder'), at('elbow'), 0.115, 0.078, 'uarm' + t, 0.06, 0.055, V(0, -1, -0.4), GREY, 0.7, 0.06);
+  cap(at('elbow'), at('wrist'), 0.075, 0.043, 'farm' + t, 0.04, 0.036, V(0, -1, -0.2), LIMB_COAT, 0.75);
+  cap(at('wrist'), at('palm'), 0.045, 0.042, 'hand' + t, 0.03, 0.014, V(0, -0.2, 1), PAW, 0.4);
+}
+const EYES = [1, -1].map((s) => V(0.138 * s, 1.272, 1.17));
+
+const tmp = V();
+function primDistance(p, x, y, z) {
+  if (p.a) {
+    const bx = p.b.x - p.a.x, by = p.b.y - p.a.y, bz = p.b.z - p.a.z, px = x - p.a.x, py = y - p.a.y, pz = z - p.a.z;
+    const t = clamp((px * bx + py * by + pz * bz) / (bx * bx + by * by + bz * bz), 0, 1);
+    return Math.hypot(px - bx * t, py - by * t, pz - bz * t) - mix(p.r1, p.r2, t);
+  }
+  tmp.set(x - p.c.x, y - p.c.y, z - p.c.z); if (p.inv) tmp.applyQuaternion(p.inv);
+  const k0 = Math.hypot(tmp.x / p.r.x, tmp.y / p.r.y, tmp.z / p.r.z), k1 = Math.hypot(tmp.x / p.r.x ** 2, tmp.y / p.r.y ** 2, tmp.z / p.r.z ** 2);
+  return k1 < 1e-6 ? -Math.min(p.r.x, p.r.y, p.r.z) : (k0 * (k0 - 1)) / k1;
+}
+function bodyDistance(x, y, z) {
+  let d = 10;
+  for (const p of prims) {
+    const e = primDistance(p, x, y, z), h = Math.max(p.k - Math.abs(d - e), 0) / p.k;
+    d = Math.min(d, e) - h * h * p.k * 0.25;
+  }
+  for (const s of [1, -1]) { // Carve the ear cup, so the ear is not a paddle.
+    const e = Math.hypot((x - 0.158 * s) / 1, (y - 1.45) / 1.5, (z - 1.035) / 1) - 0.052, h = Math.max(0.03 - Math.abs(-e - d), 0) / 0.03;
+    d = Math.max(d, -e) + h * h * 0.03 * 0.25;
+  }
+  return d;
+}
+
+/** Surface nets: one vertex per crossed cell, then a projection step onto the exact surface. */
+function sculptBody() {
+  const cell = 0.029, lo = V(-0.62, -0.06, -1.22), nx = 44, ny = 58, nz = 96;
+  const field = new Float32Array(nx * ny * nz), id = (i, j, k) => i + nx * (j + ny * k);
+  for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) field[id(i, j, k)] = bodyDistance(lo.x + i * cell, lo.y + j * cell, lo.z + k * cell);
+  const cellVert = new Int32Array(field.length).fill(-1), pos = [], index = [];
+  const corners = [...Array(8).keys()].map((c) => [c & 1, (c >> 1) & 1, c >> 2]);
+  const edges = []; for (let a = 0; a < 8; a++) for (const bit of [1, 2, 4]) if (!(a & bit)) edges.push([a, a | bit]);
+  for (let k = 0; k < nz - 1; k++) for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const f = corners.map(([a, b, c]) => field[id(i + a, j + b, k + c)]);
+    let n = 0, x = 0, y = 0, z = 0;
+    for (const [a, b] of edges) if ((f[a] < 0) !== (f[b] < 0)) {
+      const t = f[a] / (f[a] - f[b]); n++;
+      x += mix(corners[a][0], corners[b][0], t); y += mix(corners[a][1], corners[b][1], t); z += mix(corners[a][2], corners[b][2], t);
+    }
+    if (!n) continue;
+    cellVert[id(i, j, k)] = pos.length / 3; pos.push(lo.x + (i + x / n) * cell, lo.y + (j + y / n) * cell, lo.z + (k + z / n) * cell);
+  }
+  const quad = (a, b, c, d, flip) => index.push(...(flip ? [a, c, b, a, d, c] : [a, b, c, a, c, d]));
+  for (let k = 1; k < nz - 1; k++) for (let j = 1; j < ny - 1; j++) for (let i = 1; i < nx - 1; i++) {
+    const inside = field[id(i, j, k)] < 0, cv = (a, b, c) => cellVert[id(i - a, j - b, k - c)];
+    if (inside !== field[id(i + 1, j, k)] < 0) quad(cv(0, 1, 1), cv(0, 0, 1), cv(0, 0, 0), cv(0, 1, 0), !inside);
+    if (inside !== field[id(i, j + 1, k)] < 0) quad(cv(1, 0, 1), cv(1, 0, 0), cv(0, 0, 0), cv(0, 0, 1), !inside);
+    if (inside !== field[id(i, j, k + 1)] < 0) quad(cv(1, 1, 0), cv(0, 1, 0), cv(0, 0, 0), cv(1, 0, 0), !inside);
+  }
+  const count = pos.length / 3, normal = [], color = [], comb = [], fur = [], skinIndex = [], skinWeight = [];
+  const grad = (x, y, z) => { const e = 0.008; return V(bodyDistance(x + e, y, z) - bodyDistance(x - e, y, z), bodyDistance(x, y + e, z) - bodyDistance(x, y - e, z), bodyDistance(x, y, z + e) - bodyDistance(x, y, z - e)).normalize(); };
+  for (let v = 0; v < count; v++) {
+    let x = pos[v * 3], y = pos[v * 3 + 1], z = pos[v * 3 + 2], n = grad(x, y, z);
+    for (let step = 0; step < 2; step++) { const d = bodyDistance(x, y, z) * 0.8; x -= n.x * d; y -= n.y * d; z -= n.z * d; }
+    n = grad(x, y, z); pos[v * 3] = x; pos[v * 3 + 1] = y; pos[v * 3 + 2] = z; normal.push(n.x, n.y, n.z);
+
+    // Skin weights and coat values use one soft minimum over nearby body parts.
+    const dist = prims.map((p) => primDistance(p, x, y, z)), min = Math.min(...dist);
+    const byBone = new Map(), c = [0, 0, 0], cb = V(); let total = 0, len = 0, griz = 0;
+    prims.forEach((p, i) => {
+      const w = Math.exp(-(dist[i] - min) / (p.sig * 0.5)); if (w < 0.004) return;
+      total += w; byBone.set(p.bone, (byBone.get(p.bone) ?? 0) + w); len += p.fur * w; griz += p.grizzle * w; cb.addScaledVector(p.comb, w);
+      for (let q = 0; q < 3; q++) c[q] += p.color[q] * w;
+    });
+    len /= total; griz /= total; for (let q = 0; q < 3; q++) c[q] /= total;
+    const tint = (to, a) => { for (let q = 0; q < 3; q++) c[q] = mix(c[q], to[q], a); };
+    const ax = Math.abs(x);
+    const isTrunk = z > -0.95 && z < 1.0 && y > 0.72, belly = isTrunk ? smooth(-0.1, -0.55, n.y) * smooth(0.36, 0.2, ax) : 0;
+    const flank = isTrunk ? smooth(0.35, 0, Math.abs(n.y + 0.05)) * 0.4 : 0, spine = isTrunk ? smooth(0.17, 0.03, ax) * smooth(0.3, 0.8, n.y) * 0.45 : 0;
+    const throat = z > 0.95 ? smooth(-0.25, -0.7, n.y) : 0, inner = y < 0.85 && y > 0.18 && n.x * Math.sign(x) < 0 ? smooth(0, -0.7, n.x * Math.sign(x)) * 0.75 : 0;
+    tint(TAWNY, Math.max(flank, spine)); const white = Math.max(belly, throat, inner); tint(CREAM, white); griz *= 1 - white;
+    const eye = EYES.reduce((m, e) => Math.min(m, Math.hypot(x - e.x, (y - e.y) * 1.15, z - e.z)), 9);
+    tint([0.72, 0.6, 0.42], smooth(0.112, 0.082, eye) * 0.9); if (eye < 0.1) { len *= 0.5; griz *= 0.2; }
+    const earCup = y > 1.36 && n.z > 0.2 ? smooth(1.36, 1.42, y) : 0; tint([0.5, 0.33, 0.24], earCup * 0.75);
+    if (z > 1.4) { tint([0.2, 0.12, 0.09], smooth(1.42, 1.46, z)); len *= 0.4; }
+    cb.addScaledVector(n, -cb.dot(n)); if (cb.lengthSq() > 1e-6) cb.normalize();
+    color.push(...c); comb.push(cb.x, cb.y, cb.z); fur.push(len, griz);
+    const top = [...byBone].sort((a, b) => b[1] - a[1]).slice(0, 4), sum = top.reduce((s, t) => s + t[1], 0);
+    for (let q = 0; q < 4; q++) { skinIndex.push(top[q] ? BONE_ID[top[q][0]] : 0); skinWeight.push(top[q] ? top[q][1] / sum : 0); }
+  }
+  return { pos, normal, color, comb, fur, skinIndex, skinWeight, index };
+}
+function skinnedGeometry(d) {
+  const g = new THREE.BufferGeometry(), f = (name, size) => d[name] && g.setAttribute({ pos: 'position' }[name] ?? name, new THREE.Float32BufferAttribute(d[name], size));
+  f('pos', 3); f('normal', 3); f('color', 3); f('comb', 3); f('fur', 2); f('skinWeight', 4);
+  g.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(d.skinIndex, 4)); if (d.index) g.setIndex(d.index);
+  return g;
+}
+const squirrelMeshes = [];
+function addSkinned(geo, mat, cast = true) {
+  const m = new THREE.SkinnedMesh(geo, mat); m.bind(skeleton, new THREE.Matrix4());
+  m.frustumCulled = false; m.castShadow = cast; m.receiveShadow = true; scene.add(m); squirrelMeshes.push(m); return m;
+}
+
+// ───────────────────────── Squirrel: fur shells ─────────────────────────
+const SHELLS = 20;
+function furMaterial(shell) {
+  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, envMapIntensity: 0.6 });
+  m.customProgramCacheKey = () => 'fur-shell';
+  m.onBeforeCompile = (s) => {
+    s.uniforms.uShell = { value: shell };
+    s.vertexShader = s.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 comb; attribute vec2 fur; uniform float uShell; varying vec3 vRest; varying vec3 vComb; varying float vGriz;')
+      .replace('#include <begin_vertex>', `vRest = position; vComb = comb; vGriz = fur.y;
+        vec3 transformed = position + normalize(normal * (1.0 - 0.45 * uShell) + comb * (0.35 + 0.75 * uShell)) * fur.x * uShell;`);
+    s.fragmentShader = s.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform float uShell; varying vec3 vRest; varying vec3 vComb; varying float vGriz;
+        float hash3(vec3 p){ p = fract(p * vec3(.1031,.1030,.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
+        float noise3(vec3 p){ vec3 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+          return mix(mix(mix(hash3(i),hash3(i+vec3(1,0,0)),f.x),mix(hash3(i+vec3(0,1,0)),hash3(i+vec3(1,1,0)),f.x),f.y),
+                     mix(mix(hash3(i+vec3(0,0,1)),hash3(i+vec3(1,0,1)),f.x),mix(hash3(i+vec3(0,1,1)),hash3(i+vec3(1,1,1)),f.x),f.y),f.z); }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        vec3 cdir = normalize(vComb + 1e-4);
+        vec3 q = vRest + 7.0; q -= cdir * dot(vRest, cdir) * 0.62; // Stretch the noise along the hair.
+        float strand = noise3(q * 62.0), clump = noise3(q * 17.0 + 3.0), patchy = noise3(vRest * 6.0 + 9.0);
+        float hair = clamp((strand - .5) * 1.5 + .5, 0., 1.) * .72 + clump * .38;
+        if (uShell > 0.0 && hair < mix(.16, .92, uShell)) discard;
+        float tip = smoothstep(.25, 1., uShell);
+        float band = noise3(q * 48.0 + 21.0);
+        vec3 agouti = mix(diffuseColor.rgb * .5, vec3(.60,.55,.47), smoothstep(.42,.7,band));
+        diffuseColor.rgb = mix(diffuseColor.rgb, agouti, vGriz * tip * .72);
+        diffuseColor.rgb *= mix(.4, 1.25, uShell) * mix(.82, 1.14, clump) * mix(.92, 1.08, patchy);`)
+      .replace('#include <emissivemap_fragment>', `
+        float rim = pow(1.0 - saturate(dot(normal, normalize(vViewPosition))), 3.0);
+        totalEmissiveRadiance += diffuseColor.rgb * rim * .3 * uShell; // Light that passes through the hair edge.`);
+  };
+  return m;
+}
+/** Hair strands: thin tapered blades. They break up the outline of the body and form the tail. */
+function strandMaterial() {
+  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, side: THREE.DoubleSide, envMapIntensity: 0.7 });
+  m.customProgramCacheKey = () => 'strand';
+  m.onBeforeCompile = (s) => {
+    s.fragmentShader = s.fragmentShader
+      .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\nnormal = normalize(vNormal);')
+      .replace('#include <emissivemap_fragment>', 'float rim = pow(1.0 - saturate(dot(normal, normalize(vViewPosition))), 2.0); totalEmissiveRadiance += diffuseColor.rgb * rim * .28;');
+  };
+  return m;
+}
+const bodyData = sculptBody(), shells = [];
+{
+  const geo = skinnedGeometry(bodyData);
+  for (let i = 0; i < SHELLS; i++) shells.push(addSkinned(geo, furMaterial(i / (SHELLS - 1)), i === 0));
+}
+const strands = () => ({ pos: [], normal: [], color: [], skinIndex: [], skinWeight: [], index: [] });
+const hairMat = strandMaterial();
+{ // Guard hairs over the body
+  const d = strands(), b = bodyData, count = b.pos.length / 3;
+  const at = (a, i, n = 3) => a.slice(i * n, i * n + n);
+  for (let h = 0; h < 11000; h++) {
+    const i = Math.floor(rnd() * count), [len, griz] = at(b.fur, i, 2); if (len < 0.045) continue;
+    const p = V(...at(b.pos, i)), n = V(...at(b.normal, i)), c = V(...at(b.comb, i)), col = at(b.color, i);
+    p.add(V(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).multiplyScalar(0.03));
+    const l = len * (1.15 + rnd() * 0.7), dir = n.clone().multiplyScalar(0.5).add(c).add(V(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).multiplyScalar(0.5)).normalize();
+    const w = V().crossVectors(dir, n).normalize().multiplyScalar(0.006), v0 = d.pos.length / 3, tone = rnd() < 0.5 ? 0.55 : 1.5;
+    const mid = p.clone().addScaledVector(n, len * 0.35), tip = p.clone().addScaledVector(dir, l).addScaledVector(n, len * 0.15);
+    for (const q of [mid.clone().sub(w), mid.clone().add(w), tip]) d.pos.push(q.x, q.y, q.z);
+    for (let k = 0; k < 3; k++) { d.normal.push(n.x, n.y, n.z); d.color.push(...col.map((v) => v * (k < 2 ? 0.9 : mix(1.1, tone, griz)))); d.skinIndex.push(...at(b.skinIndex, i, 4)); d.skinWeight.push(...at(b.skinWeight, i, 4)); }
+    d.index.push(v0, v0 + 1, v0 + 2);
+  }
+  addSkinned(skinnedGeometry(d), hairMat, false);
+}
+{ // Tail: a thin core with banded hairs. Grey squirrel hairs go tawny, black, then silver at the tip.
+  const d = strands(), total = (TAIL_N - 1) * TAIL_LEN, stops = [[0, [0.24, 0.15, 0.085]], [0.34, [0.3, 0.19, 0.1]], [0.52, [0.045, 0.032, 0.024]], [0.76, [0.06, 0.045, 0.035]], [0.88, [0.7, 0.66, 0.59]], [1, [0.92, 0.89, 0.83]]];
+  const colorAt = (t) => { const i = Math.max(1, stops.findIndex((s) => s[0] >= t)); const [a, ca] = stops[i - 1], [b, cb] = stops[i]; return ca.map((v, q) => mix(v, cb[q], (t - a) / (b - a))); };
+  const weightAt = (z) => { const f = clamp((-0.9 - z) / TAIL_LEN, 0, TAIL_N - 1.001), i = Math.floor(f), t = smooth(0.2, 0.8, f - i); return [i, t]; };
+  const push = (p, n, c, bone, t) => { d.pos.push(p.x, p.y, p.z); d.normal.push(n.x, n.y, n.z); d.color.push(...c); d.skinIndex.push(BONE_ID['tail' + bone], BONE_ID['tail' + Math.min(bone + 1, TAIL_N - 1)], 0, 0); d.skinWeight.push(1 - t, t, 0, 0); };
+  for (let r = 0; r <= 30; r++) for (let a = 0; a < 8; a++) {
+    const u = r / 30, ang = (a / 8) * 6.2832, n = V(Math.cos(ang), Math.sin(ang), 0), z = -0.82 - u * (total + 0.05), rad = mix(0.12, 0.03, Math.sqrt(u));
+    push(V(n.x * rad, 1.14 + n.y * rad, z), n, [0.16, 0.1, 0.06], ...weightAt(z));
+    if (r) { const v = r * 8 + a, w = r * 8 + ((a + 1) % 8); d.index.push(v, v - 8, w, w, v - 8, w - 8); }
+  }
+  for (let h = 0; h < 9500; h++) {
+    const u = Math.pow(rnd(), 0.85), ang = rnd() * 6.2832, z = -0.86 - u * total, [bone, t] = weightAt(z);
+    const flat = V(Math.cos(ang) * 1.3, Math.sin(ang) * 0.72, 0), radial = V(Math.cos(ang), Math.sin(ang), 0);
+    const profile = mix(0.16, 1, smooth(0, 0.3, u)) * mix(1, 0.86, smooth(0.75, 1, u)), len = 0.6 * profile * (0.72 + rnd() * 0.42);
+    const sweep = mix(0.82, 0.26, smooth(0.1, 1, u)) + (rnd() - 0.5) * 0.35;
+    const dir = flat.multiplyScalar(Math.sin(sweep)).add(V((rnd() - 0.5) * 0.25, (rnd() - 0.5) * 0.25, -Math.cos(sweep))).normalize();
+    const root = V(radial.x * 0.05, 1.14 + radial.y * 0.05, z), wdir = V().crossVectors(dir, V(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5)).normalize();
+    const width = 0.0085 + rnd() * 0.007, v0 = d.pos.length / 3, n = radial.clone().multiplyScalar(0.85).add(V(0, 0.2, -0.1)).normalize(), shade = 0.75 + rnd() * 0.5;
+    const steps = [0, 0.3, 0.56, 0.8, 1];
+    steps.forEach((s, i) => {
+      const p = root.clone().addScaledVector(dir, len * s); p.z -= s * s * len * 0.22; // Hairs curve toward the tip.
+      const c = colorAt(s).map((v) => v * shade), w = width * [0.6, 1, 1, 0.75, 0][i];
+      if (i < 4) { push(p.clone().addScaledVector(wdir, -w), n, c, bone, t); push(p.clone().addScaledVector(wdir, w), n, c, bone, t); } else push(p, n, c, bone, t);
+      if (i > 0 && i < 4) { const a = v0 + i * 2; d.index.push(a - 2, a - 1, a, a, a - 1, a + 1); }
+      if (i === 4) d.index.push(v0 + 6, v0 + 7, v0 + 8);
+    });
+  }
+  addSkinned(skinnedGeometry(d), hairMat, true);
+}
+
+// ───────────────────────── Squirrel: eyes, nose, whiskers, toes ─────────────────────────
+/** Attach a rigid mesh to a bone. Position and direction use bind-pose coordinates. */
+function attach(bone, geo, mat, p, cast = false) { const m = new THREE.Mesh(geo, mat); m.position.copy(p).sub(BIND[bone]); m.castShadow = cast; m.receiveShadow = true; bones[bone].add(m); squirrelMeshes.push(m); return m; }
+const eyeMat = new THREE.MeshPhysicalMaterial({ color: 0x0b0604, roughness: 0.12, clearcoat: 1, clearcoatRoughness: 0.02, envMapIntensity: 2.2 });
+const lidMat = new THREE.MeshStandardMaterial({ color: 0x8d6b48, roughness: 0.95 });
+const lids = [];
+for (const e of EYES) {
+  const s = Math.sign(e.x), eye = attach('head', new THREE.SphereGeometry(0.062, 24, 18), eyeMat, e); eye.scale.set(0.82, 0.95, 1.06); eye.rotation.y = -0.35 * s;
+  // Each lid is a half shell. It turns around the eye to blink.
+  const lid = attach('head', new THREE.SphereGeometry(0.067, 20, 10, 0, 6.2832, 0, 1.25), lidMat, e); lid.scale.set(0.84, 0.97, 1.08); lid.userData.side = s; lids.push(lid);
+}
+const skinMat = new THREE.MeshStandardMaterial({ color: 0x4d342a, roughness: 0.6 }), clawMat = new THREE.MeshStandardMaterial({ color: 0x1d1512, roughness: 0.35 });
+const noseMat = new THREE.MeshStandardMaterial({ color: 0x2a1815, roughness: 0.38 });
+const nose = attach('head', new THREE.SphereGeometry(0.034, 16, 12), noseMat, V(0, 1.178, 1.452)); nose.scale.set(1.05, 0.72, 0.7);
+{ // Whiskers
+  const pts = [];
+  for (const s of [1, -1]) for (let i = 0; i < 9; i++) {
+    const from = V(0.052 * s, 1.165 + (i % 3) * 0.014, 1.36 - Math.floor(i / 3) * 0.028), l = 0.26 + rnd() * 0.16;
+    const dir = V(s, ((i % 3) - 1) * 0.28 + 0.05, -0.12 - rnd() * 0.45).normalize();
+    for (let k = 0; k < 5; k++) for (const t of [k / 5, (k + 1) / 5]) pts.push(from.clone().addScaledVector(dir, l * t).add(V(0, -t * t * 0.07, 0)).sub(BIND.head));
+  }
+  const w = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0x1c130e, transparent: true, opacity: 0.6 })); bones.head.add(w); squirrelMeshes.push(w);
+}
+for (const [t, s] of [['L', 1], ['R', -1]]) {
+  // A digit is two capsules and a hooked claw, with a small knuckle arch.
+  const digit = (bone, base, yaw, len, r) => {
+    const g = new THREE.Group(); g.position.copy(base).sub(BIND[bone]); g.rotation.y = yaw; bones[bone].add(g);
+    const seg = (a, b, r1, mat) => { const m = new THREE.Mesh(new THREE.CapsuleGeometry(r1, a.distanceTo(b), 4, 8), mat); m.position.copy(a).lerp(b, 0.5); m.quaternion.setFromUnitVectors(Y_AXIS, b.clone().sub(a).normalize()); m.castShadow = m.receiveShadow = true; g.add(m); squirrelMeshes.push(m); };
+    const k = V(0, 0.022, len * 0.5), e = V(0, -0.012, len); seg(V(0, 0, 0), k, r, digitMat); seg(k, e, r * 0.88, digitMat);
+    const claw = new THREE.Mesh(new THREE.ConeGeometry(r * 0.55, 0.07, 8), clawMat); claw.position.set(0, -0.012, len + 0.036); claw.rotation.x = Math.PI / 2 + 0.55; g.add(claw); squirrelMeshes.push(claw);
+  };
+  const digitMat = new THREE.MeshStandardMaterial({ color: 0x6a4a35, roughness: 0.85 });
+  [[-0.055, -0.3, 0.12], [-0.028, -0.1, 0.17], [0, 0, 0.185], [0.028, 0.1, 0.17], [0.055, 0.32, 0.12]].forEach(([x, yaw, l]) => digit('toe' + t, side(LIMB.ball, s).add(V(x, -0.012, 0.02)), yaw, l, 0.021));
+  [[-0.036, -0.28, 0.095], [-0.012, -0.08, 0.125], [0.012, 0.1, 0.125], [0.036, 0.32, 0.095]].forEach(([x, yaw, l]) => digit('hand' + t, side(LIMB.palm, s).add(V(x, -0.008, 0.01)), yaw, l, 0.017));
+}
+const snack = makeAcorn(); snack.scale.setScalar(0.62); snack.visible = false; scene.add(snack);
+
+// ───────────────────────── Player state ─────────────────────────
+const SPAWN = V(-4, 0, 30);
+const player = {
+  mode: 'air', p: SPAWN.clone(), v: V(), up: V(0, 1, 0), normal: V(0, 1, 0), fwd: V(0, 0, -1), on: null, face: null, scramble: 0,
+  coyote: 0, jumpBuffer: 0, windup: 0, jumpHeld: false, rising: false, leaping: false, airTime: 0, still: 0, turn: 0,
+  wallTime: 0, wallNormal: V(), kicked: false, aim: null, aimTime: 0, noGrab: 0, eat: 0, landed: 0, speed: 0,
+};
+const input = { x: 0, y: 0, sprint: false, creep: false, jump: false, aim: false };
+
+// ───────────────────────── Animation ─────────────────────────
+const segLen = (a, b) => BIND[a].distanceTo(BIND[b]);
+const LEN = { thigh: segLen('thighL', 'shinL'), shin: segLen('shinL', 'footL'), foot: segLen('footL', 'toeL'), uarm: segLen('uarmL', 'farmL'), farm: segLen('farmL', 'handL'), hand: LIMB.wrist.distanceTo(LIMB.palm) };
+const anim = {
+  phase: 0, bound: 0, sit: 0, air: 0, climb: 0, crouch: 0, squash: 0, squashV: 0, pitch: 0, flex: 0, turn: 0, time: 0, stepLift: 0,
+  lookYaw: 0, lookPitch: 0, lookGoalYaw: 0, lookGoalPitch: 0, nextLook: 1, blink: 0, nextBlink: 2, flick: 0, nextFlick: 1.5, earTwitch: 0, spin: 0,
+  feet: ['HL', 'HR', 'FL', 'FR'].map((id) => ({ id, hind: id[0] === 'H', s: id[1] === 'L' ? 1 : -1, pos: V(), plant: V(), from: V(), stance: true, step: 1, lift: 0 })),
+  tail: [...Array(TAIL_N + 1)].map(() => ({ p: V(), d: V(0, 0, 1), v: V() })), tailReady: false, gait: '',
+};
+const frameQuat = (x, y, z) => new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+/** Orientation whose Z axis is dir and whose Y axis is nearest to ref. */
+function aimQuat(dir, ref) {
+  const z = dir.clone().normalize(); let x = V().crossVectors(ref, z);
+  if (x.lengthSq() < 1e-6) x = V().crossVectors(Math.abs(z.x) < 0.9 ? X_AXIS : Y_AXIS, z);
+  x.normalize(); return frameQuat(x, V().crossVectors(z, x), z);
+}
+const restLimb = (a, b, ref) => aimQuat(b.clone().sub(a), ref).invert();
+const REST = {};
+for (const [t, s] of [['L', 1], ['R', -1]]) {
+  const bend = (a, b, hind) => { const d = side(b, s).sub(side(a, s)).normalize(); return hind ? V().crossVectors(d, X_AXIS) : V().crossVectors(X_AXIS, d); };
+  const out = (v) => v.addScaledVector(X_AXIS, 0.35 * s);
+  REST['H' + t] = { bend: out(bend(LIMB.hip, LIMB.ankle, true)) }; REST['F' + t] = { bend: out(bend(LIMB.shoulder, LIMB.wrist, false)) };
+  Object.assign(REST['H' + t], { a: restLimb(side(LIMB.hip, s), side(LIMB.knee, s), REST['H' + t].bend), b: restLimb(side(LIMB.knee, s), side(LIMB.ankle, s), REST['H' + t].bend), foot: restLimb(side(LIMB.ankle, s), side(LIMB.ball, s), Y_AXIS) });
+  Object.assign(REST['F' + t], { a: restLimb(side(LIMB.shoulder, s), side(LIMB.elbow, s), REST['F' + t].bend), b: restLimb(side(LIMB.elbow, s), side(LIMB.wrist, s), REST['F' + t].bend), foot: restLimb(side(LIMB.wrist, s), side(LIMB.palm, s), Y_AXIS) });
+}
+function setBone(name, p, q) { bones[name].position.copy(p); bones[name].quaternion.copy(q); }
+
+/** Two-bone IK. The bend direction is a sagittal turn of the limb axis, so it never flips. */
+function solveLimb(root, target, l1, l2, bend) {
+  const d = target.clone().sub(root), dist = clamp(d.length(), Math.abs(l1 - l2) + 0.03, (l1 + l2) * 0.992); d.normalize();
+  const cos = (l1 * l1 + dist * dist - l2 * l2) / (2 * l1 * dist), sin = Math.sqrt(Math.max(0, 1 - cos * cos));
+  const pole = bend.clone().addScaledVector(d, -bend.dot(d)).normalize();
+  return { mid: root.clone().addScaledVector(d, l1 * cos).addScaledVector(pole, l1 * sin), end: root.clone().addScaledVector(d, dist) };
+}
+/** Drop a foot target onto the surface below the body. */
+function groundFoot(p, up, reach = 1.1) {
+  const hit = raycast(p.clone().addScaledVector(up, 0.8), up.clone().negate(), 0.8 + reach);
+  return hit && hit.normal.dot(up) > 0.35 ? hit.point : p;
+}
+
+function animate(dt) {
+  const s = player, a = anim; a.time += dt;
+  const U = s.up.clone().normalize(), F = s.fwd.clone().addScaledVector(U, -s.fwd.dot(U)).normalize(), X = V().crossVectors(U, F);
+  const qBody = frameQuat(X, U, F);
+  const speed = s.speed, moving = s.mode !== 'air' && speed > 0.7;
+  const toward = (key, goal, rate) => { a[key] += (goal - a[key]) * ease(rate, dt); };
+
+  // Blend weights
+  const sitting = s.mode === 'ground' && !s.aim && s.still > (s.eat > 0 ? 0.25 : 1.6);
+  toward('sit', sitting ? 1 : 0, sitting ? 5.5 : 16); toward('air', s.mode === 'air' ? 1 : 0, s.mode === 'air' ? 18 : 22);
+  toward('climb', s.mode === 'climb' ? 1 : 0, 14); toward('bound', s.mode === 'climb' ? 0.55 : smooth(7, 13, speed), 9);
+  toward('crouch', s.aim ? 1 : s.windup > 0 ? 0.95 : input.creep && s.mode === 'ground' ? 0.5 : 0, s.windup > 0 ? 55 : 13); toward('turn', clamp(s.turn * 0.09, -0.9, 0.9), 10);
+  a.squashV += (-a.squash * 420 - a.squashV * 25) * dt; a.squash = clamp(a.squash + a.squashV * dt, -0.12, 0.5);
+
+  // Gait clock. One stride covers a distance that grows with speed, as in a real half-bound.
+  const stride = s.mode === 'climb' ? 2.3 : mix(1.7, 3.6 + speed * 0.088, smooth(7, 13, speed)), freq = moving ? speed / stride : 0;
+  a.phase = (a.phase + freq * dt) % 1;
+  const ph = a.phase, tau = Math.PI * 2, B = a.bound * (moving ? 1 : 0), run = B * (1 - a.air);
+  const wave = (at) => Math.cos(tau * (ph - at)), power = smooth(8, 36, speed) * 0.5 + 0.65;
+  const gaitFlex = wave(0.94) * run * power;
+  const bob = run * power * (0.13 * wave(0.42) + 0.07 * Math.cos(2 * tau * (ph - 0.41))) + (1 - B) * (moving ? 0.018 * Math.cos(2 * tau * ph) : 0);
+  const gaitPitch = 0.17 * wave(0.3) * run * power;
+
+  // Air pose follows the flight arc: stretch on launch, tuck at the top, reach for landing.
+  const vy = s.v.y, flat = Math.hypot(s.v.x, s.v.z), launch = smooth(4, 26, vy), fall = smooth(2, -22, vy), tuck = 1 - Math.max(launch, fall);
+  const airPitch = clamp(Math.atan2(vy, Math.max(flat, 9)) * 0.72, -0.62, 0.95);
+  const spread = smooth(12, 30, flat); // Fast leaps stay stretched. Slow hops tuck.
+  const airFlex = tuck * mix(0.55, -0.2, spread) - launch * 0.42 - fall * 0.05;
+  toward('pitch', mix(gaitPitch, airPitch, a.air), 24); toward('flex', mix(gaitFlex, airFlex, a.air) + a.crouch * 0.55 + a.squash * 0.9, 30);
+  const pitch = a.pitch, flex = a.flex, sit = a.sit * (1 - a.air), cl = a.climb;
+
+  // Head: short, fast glances with still holds between them.
+  a.nextLook -= dt;
+  if (a.nextLook < 0) { a.nextLook = 0.35 + Math.random() * 1.7; a.lookGoalYaw = (Math.random() - 0.5) * (moving ? 0.35 : 1.7); a.lookGoalPitch = (Math.random() - 0.4) * 0.45; if (Math.random() < 0.4) a.earTwitch = 1; }
+  if (s.aim) { const d = s.aim.target.clone().sub(s.p).normalize(); a.lookGoalYaw = clamp(Math.atan2(d.dot(X), d.dot(F)), -1.1, 1.1); a.lookGoalPitch = clamp(Math.asin(clamp(d.dot(U), -1, 1)), -0.5, 0.9); }
+  if (s.eat > 0 && sit > 0.6) { a.lookGoalYaw = 0; a.lookGoalPitch = -0.3; }
+  toward('lookYaw', a.lookGoalYaw, 20); toward('lookPitch', a.lookGoalPitch, 18); a.earTwitch *= Math.exp(-7 * dt);
+  const nibble = s.eat > 0 && sit > 0.7 ? Math.sin(a.time * 52) * 0.035 * (Math.sin(a.time * 2.3) > -0.4 ? 1 : 0) : 0;
+  const breathe = Math.sin(a.time * (moving ? 22 : 9)) * 0.012;
+
+  // Spine: absolute pitch per joint in body space, positive is nose up.
+  const sway = moving && s.mode !== 'air' ? Math.sin(tau * ph) * 0.09 * (1 - B) : 0;
+  const wiggle = s.aim ? Math.sin(a.time * 15) * 0.07 * smooth(0.12, 0.35, s.aimTime) : 0;
+  const chain = [ // [joint, quadruped pitch, sitting pitch, climbing pitch, flex gain, yaw gain]
+    ['pelvis', 0.16, 0.92, 0.02, 0.5, -0.5], ['spine1', 0.04, 1.1, 0, 0.14, -0.2], ['spine2', -0.13, 1.0, -0.02, -0.3, 0.12], ['chest', -0.1, 0.72, 0.03, -0.52, 0.42],
+    ['neck', 0.3, 0.5, 0.3, -0.3, 0.7], ['head', 0.02, 0, 0.12, -0.02, 0.95],
+  ];
+  const pelvisY = mix(mix(0.9, 0.45, sit), 0.5, cl) + bob - a.crouch * 0.3 - a.squash * 0.95 - (1 - a.air) * run * 0.06 - a.air * 0.05 + a.stepLift;
+  const pelvisZ = mix(-0.6, -0.42, sit) + flex * 0.2 - a.crouch * 0.08;
+  const qPitch = new THREE.Quaternion().setFromAxisAngle(X_AXIS, -pitch), pivot = V(0, 0.8, 0);
+  const pelvisLocal = V(wiggle * 1.2 + sway * 0.3, pelvisY, pelvisZ).sub(pivot).applyQuaternion(qPitch).add(pivot);
+  const toWorld = (v) => v.clone().applyQuaternion(qBody).add(s.p);
+  const joint = {}; let at = toWorld(pelvisLocal), prev = null;
+  for (const [name, quad, up, wall, bendGain, yawGain] of chain) {
+    let angle = mix(mix(quad, up, sit), wall, cl) + flex * bendGain, yaw = a.turn * yawGain * 0.75 + (sway + wiggle) * (yawGain < 0 ? 1 : -0.6);
+    const headShare = name === 'head' ? 1 : name === 'neck' ? 0.4 : 0;
+    angle += pitch * (name === 'head' ? 0.35 : name === 'neck' ? 0.75 : 1) + a.lookPitch * headShare + nibble * headShare; yaw += a.lookYaw * headShare;
+    const q = qBody.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(-angle, yaw, -a.turn * 0.22 * run, 'YXZ')));
+    if (prev) at = joint[prev].p.clone().add(BIND[name].clone().sub(BIND[prev]).applyQuaternion(joint[prev].q));
+    joint[name] = { p: at, q }; setBone(name, at, q); prev = name;
+  }
+  bones.spine2.scale.setScalar(1 + breathe + sit * 0.06); bones.pelvis.scale.set(1 + sit * 0.1, 1 + sit * 0.05, 1);
+  const fromBone = (bone, bind) => bind.clone().sub(BIND[bone]).applyQuaternion(joint[bone].q).add(joint[bone].p);
+  for (const [t, sd] of [['L', 1], ['R', -1]]) {
+    const back = 0.35 * a.air + 0.2 * run + a.crouch * 0.15, tw = a.earTwitch * Math.sin(a.time * 60) * 0.25;
+    setBone('ear' + t, fromBone('head', BIND['ear' + t]), joint.head.q.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(-back + tw, 0, 0))));
+  }
+  a.nextBlink -= dt; if (a.nextBlink < 0) { a.nextBlink = 1.2 + Math.random() * 3.5; a.blink = 1; } a.blink = Math.max(0, a.blink - dt * 7);
+  for (const lid of lids) lid.rotation.set(mix(-1.25, 0.12, Math.sin(a.blink * Math.PI)), 0, lid.userData.side * -0.35);
+  nose.position.y = 1.178 - BIND.head.y + Math.sin(a.time * 31) * 0.004 * (Math.sin(a.time * 1.7) > 0 ? 1 : 0);
+
+  // Feet: planted in the world during stance, swung to the predicted landing point in flight.
+  const vel = s.v.clone().addScaledVector(U, -s.v.dot(U)), period = freq > 0 ? 1 / freq : 1;
+  for (const f of a.feet) {
+    const wide = mix(mix(f.hind ? mix(0.3, 0.37, B) : mix(0.2, 0.14, B), f.hind ? 0.34 : 0.2, sit), f.hind ? 0.58 : 0.46, cl);
+    const homeZ = f.hind ? mix(mix(-0.34, -0.22, B), 0.05, sit) - cl * 0.3 : mix(0.6, 0.5, B) + cl * 0.3 + (f.s * 0.09 * B);
+    const home = toWorld(V(wide * f.s, 0, homeZ + (s.aim ? (f.hind ? 0.22 : -0.02) : 0)));
+    const walkOffset = { HL: 0, FL: 0.25, HR: 0.5, FR: 0.75 }[f.id], boundOffset = f.hind ? (f.s > 0 ? 0 : 0.035) : f.s > 0 ? 0.46 : 0.54;
+    const duty = mix(0.64, Math.min(0.32, (f.hind ? 1.75 : 1.4) / stride), a.bound), fp = (ph - mix(walkOffset, boundOffset, a.bound) + 2) % 1;
+    if (s.on && s.mode === 'ground') { f.plant.add(s.on.shift); f.pos.add(s.on.shift); f.from.add(s.on.shift); }
+    if (s.mode === 'air') {
+      const reach = f.hind
+        ? V(0.27 * f.s, 0, 0).add(V(0, 0.36, -1.62).multiplyScalar(launch)).add(V(0.12 * spread * f.s, mix(0.42, 0.56, spread), mix(-0.22, -1.25, spread)).multiplyScalar(tuck)).add(V(0.06 * f.s, 0.12, 0.02).multiplyScalar(fall))
+        : V(0.17 * f.s, 0, 0).add(V(0, 0.72, 1.28).multiplyScalar(launch)).add(V(0.02 * f.s, mix(0.52, 0.7, spread), mix(1.05, 1.32, spread)).multiplyScalar(tuck)).add(V(0.02 * f.s, 0.02, 1.12).multiplyScalar(fall));
+      reach.sub(pivot).applyQuaternion(qPitch).add(pivot);
+      const goal = toWorld(reach); f.pos.add(s.v.clone().multiplyScalar(dt)).lerp(goal, ease(s.airTime < 0.05 && f.hind ? 16 : 26, dt)); f.stance = false; f.step = 1; f.lift = 0.5; f.from.copy(f.pos);
+    } else if (moving) {
+      if (fp < duty) {
+        if (!f.stance) { f.stance = true; f.plant.copy(groundFoot(home.clone().addScaledVector(vel, duty * period * 0.5 * (f.hind ? 1.15 : 1)), U)); pawSound(speed); }
+        f.pos.lerp(f.plant, ease(45, dt)); f.lift = 0;
+      } else {
+        if (f.stance) { f.stance = false; f.from.copy(f.pos); }
+        const t = (fp - duty) / (1 - duty), land = groundFoot(home.clone().addScaledVector(vel, (1 - fp + duty * 0.5) * period), U);
+        const swing = t * t * (3 - 2 * t); f.pos.copy(f.from).lerp(land, swing).addScaledVector(U, Math.sin(t * Math.PI) * mix(0.14, f.hind ? 0.42 : 0.34, B)); f.lift = Math.sin(t * Math.PI);
+      }
+      f.step = 1;
+    } else {
+      // Standing: take a small corrective step only when a foot is too far from home.
+      const goal = groundFoot(home, U); if (f.step >= 1 && f.pos.distanceTo(goal) > (sit > 0.1 ? 0.06 : 0.24)) { f.step = 0; f.from.copy(f.pos); }
+      if (f.step < 1) { f.step = Math.min(1, f.step + dt * 9); f.pos.copy(f.from).lerp(goal, smooth(0, 1, f.step)).addScaledVector(U, Math.sin(f.step * Math.PI) * 0.12); }
+      f.lift = Math.sin(f.step * Math.PI); f.stance = true; f.plant.copy(f.pos);
+    }
+    solveLeg(f, joint, { U, F, X, sit, cl, nibble, toWorld });
+  }
+  snack.visible = s.eat > 0 && sit > 0.5; if (snack.visible) { snack.position.copy(toWorld(V(0, 0, 0))).copy(anim.feet[2].hold).lerp(anim.feet[3].hold, 0.5).addScaledVector(F, 0.02).addScaledVector(U, 0.05); snack.quaternion.copy(joint.head.q); }
+  simulateTail(dt, joint, { U, F, X, run, sit, cl, ph });
+  a.gait = s.mode === 'air' ? (s.leaping ? 'Leap' : vy > 0 ? 'Jump' : 'Fall') : s.aim ? 'Aim' : s.mode === 'climb' ? (s.scramble ? 'Scramble' : 'Climb') : moving ? (a.bound > 0.6 ? (speed > 27 ? 'Full bound' : 'Bound') : 'Walk') : sit > 0.5 ? (s.eat > 0 ? 'Eat' : 'Sit') : 'Stand';
+}
+
+function solveLeg(f, joint, { U, F, X, sit, cl, nibble, toWorld }) {
+  const s = player, key = f.id, t = f.id[1], rest = REST[key], sd = f.s, trunk = joint[f.hind ? 'pelvis' : 'chest'];
+  const root = side(f.hind ? LIMB.hip : LIMB.shoulder, sd).sub(BIND[f.hind ? 'pelvis' : 'chest']).applyQuaternion(trunk.q).add(trunk.p);
+  const rel = f.pos.clone().sub(root).dot(F); // Positive when the foot is ahead of the hip or shoulder.
+  let footDir = F.clone().addScaledVector(X, sd * (f.hind ? 0.16 : 0.06)), contact = f.pos.clone();
+  if (f.hind) {
+    root.addScaledVector(F, clamp(rel * 0.08, -0.08, 0.08));
+    // Head-down climbing: squirrels turn the hind feet backward to hang from the claws.
+    const reversed = s.mode === 'climb' ? smooth(-0.1, -0.7, F.y) : 0;
+    if (reversed > 0) { footDir.multiplyScalar(1 - 2 * reversed).addScaledVector(X, sd * (0.4 + Math.sin(reversed * Math.PI))).normalize(); }
+    const heel = clamp(0.3 - rel * 0.75 + f.lift * 0.35, 0.02, 1.25) * (1 - sit * 0.95) * (1 - cl * 0.6);
+    const airborne = s.mode === 'air' ? 1 : 0, dir = airborne ? footDir.clone().multiplyScalar(0.35).add(contact.clone().sub(root).normalize()).normalize() : footDir.clone().multiplyScalar(Math.cos(heel)).addScaledVector(U, -Math.sin(heel)).normalize();
+    const ankleGoal = contact.clone().addScaledVector(U, 0.05).addScaledVector(dir, -LEN.foot);
+    const axis = ankleGoal.clone().sub(root).normalize(), bend = V().crossVectors(axis, X).addScaledVector(X, 0.35 * sd + cl * 0.5 * sd + sit * 0.35 * sd);
+    const { mid, end } = solveLimb(root, ankleGoal, LEN.thigh, LEN.shin, bend);
+    setBone('thigh' + t, root, aimQuat(mid.clone().sub(root), bend).multiply(rest.a)); setBone('shin' + t, mid, aimQuat(end.clone().sub(mid), bend).multiply(rest.b));
+    setBone('foot' + t, end, aimQuat(dir, U).multiply(rest.foot));
+    const flatToe = clamp(1 - f.lift * 1.2, 0, 1) * (1 - airborne); setBone('toe' + t, end.clone().addScaledVector(dir, LEN.foot), aimQuat(dir.clone().lerp(footDir, flatToe).normalize(), U));
+    return;
+  }
+  root.addScaledVector(F, clamp(rel * 0.22, -0.14, 0.16) * (1 - sit)); // The shoulder blade slides with the arm.
+  const lift = 0.09, dir = footDir.clone().addScaledVector(U, -f.lift * 0.8 - (s.mode === 'air' ? 0.1 : 0)).normalize();
+  const wristGoal = contact.clone().addScaledVector(U, lift).addScaledVector(dir, -LEN.hand);
+  // Sitting: the forepaws leave the ground and hold food, or rest on the chest.
+  const eating = s.eat > 0 ? 1 : 0, mouth = joint.head.p.clone().add(V(0.085 * sd, -0.2, 0.36).applyQuaternion(joint.head.q));
+  const chest = V(0.1 * sd, -0.12, 0.42).applyQuaternion(aimQuat(F, U)).add(joint.chest.p), paws = chest.lerp(mouth, eating).addScaledVector(U, nibble * 0.5);
+  const hold = smooth(0.35, 0.95, sit); wristGoal.lerp(paws, hold);
+  const holdDir = F.clone().multiplyScalar(0.45).addScaledVector(X, -sd * 0.8).addScaledVector(U, eating ? 0.25 : -0.7); dir.lerp(holdDir, hold).normalize();
+  const axis = wristGoal.clone().sub(root).normalize(), bend = V().crossVectors(X, axis).addScaledVector(X, (0.35 + cl * 0.6) * sd);
+  const { mid, end } = solveLimb(root, wristGoal, LEN.uarm, LEN.farm, bend);
+  setBone('uarm' + t, root, aimQuat(mid.clone().sub(root), bend).multiply(rest.a)); setBone('farm' + t, mid, aimQuat(end.clone().sub(mid), bend).multiply(rest.b));
+  setBone('hand' + t, end, aimQuat(dir, U).multiply(rest.foot)); f.hold = end.clone().addScaledVector(dir, LEN.hand + 0.05);
+}
+
+/** Tail: every segment direction is a damped spring. Softer springs near the tip make it lag, whip and settle. */
+function simulateTail(dt, joint, { U, F, X, run, sit, cl, ph }) {
+  const a = anim, s = player, root = V(0, 0.05, -0.3).applyQuaternion(joint.pelvis.q).add(joint.pelvis.p), tail = a.tail;
+  a.nextFlick -= dt; if (a.nextFlick < 0) { a.nextFlick = 1 + Math.random() * 3.5; a.flick = 1; } a.flick = Math.max(0, a.flick - dt * 1.7);
+  if (!a.tailReady) { for (const n of tail) { n.d.copy(F).negate(); n.v.set(0, 0, 0); } a.tailReady = true; }
+  const steps = Math.max(1, Math.ceil(dt / (1 / 120))), h = dt / steps, calm = (1 - run) * (1 - a.air) * (1 - cl);
+  for (let i = 0; i < TAIL_N; i++) {
+    const u = i / (TAIL_N - 1), n = tail[i];
+    // Angle from straight back toward up. Above 90 degrees the tail leans over the back.
+    const stand = mix(0.0, 0.85, smooth(0.1, 0.7, u)) - smooth(0.75, 1, u) * 0.5;
+    const seat = mix(0.75, 1.72, smooth(0, 0.3, u)) + smooth(0.3, 0.6, u) * 0.12 - smooth(0.66, 1, u) * 1.75;
+    const angle = mix(stand, seat, sit) * calm + run * (0.2 + 0.34 * Math.sin(Math.PI * 2 * ph - u * 2.2) * (0.35 + u)) + a.air * (0.1 + 0.22 * u) + cl * 0.14
+      + a.flick * Math.sin(a.time * 24 - u * 4) * 0.42 * u * (1 - run) * (1 - a.air);
+    const swing = Math.sin(a.time * 1.6 - u * 2) * 0.12 * calm - a.turn * 0.7 * u + (s.aim ? Math.sin(a.time * 15 - u * 4) * 0.12 * u : 0);
+    const goal = F.clone().multiplyScalar(-Math.cos(angle)).addScaledVector(U, Math.sin(angle)).addScaledVector(X, swing);
+    goal.addScaledVector(s.v, -0.02 * (0.25 + u) * (s.mode === 'climb' ? 0.3 : 1)).normalize(); // Air drag pulls the tail behind the motion.
+    const stiff = mix(620, 170, u), damp = mix(34, 15, u);
+    for (let k = 0; k < steps; k++) { n.v.addScaledVector(goal.clone().sub(n.d), stiff * h).multiplyScalar(Math.max(0, 1 - damp * h)); n.d.addScaledVector(n.v, h); }
+    if (n.d.lengthSq() < 0.01) n.d.copy(goal); n.d.normalize();
+  }
+  tail[0].p.copy(root);
+  for (let i = 0; i < TAIL_N; i++) {
+    const next = tail[i + 1].p.copy(tail[i].p).addScaledVector(tail[i].d, TAIL_LEN), height = next.clone().sub(s.p).dot(U);
+    if (s.mode !== 'air' && height < 0.18) next.addScaledVector(U, 0.18 - height);
+  }
+  let ref = U.clone().applyQuaternion(aimQuat(F, U).invert().premultiply(joint.pelvis.q));
+  for (let i = 0; i < TAIL_N; i++) {
+    const back = tail[i].p.clone().sub(tail[i + 1].p).normalize(); // Bind pose points the tail along -Z, so +Z runs tip to root.
+    const q = aimQuat(back, ref); ref = V(0, 1, 0).applyQuaternion(q); setBone('tail' + i, tail[i].p, q);
+  }
+}
+
+// ───────────────────────── Sound ─────────────────────────
+const sound = { ctx: null, on: true };
+function tick(freq, len, gain, type = 'triangle', slide = 0.5) {
+  if (!sound.ctx || !sound.on) return;
+  const c = sound.ctx, o = c.createOscillator(), g = c.createGain(), t = c.currentTime;
+  o.type = type; o.frequency.setValueAtTime(freq, t); o.frequency.exponentialRampToValueAtTime(freq * slide, t + len);
+  g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(0.0001, t + len); o.connect(g).connect(c.destination); o.start(t); o.stop(t + len);
+}
+function pawSound(speed) { tick(170 + Math.random() * 90, 0.035, 0.02 + Math.min(speed, 40) * 0.0008); }
+
+// ───────────────────────── Movement ─────────────────────────
+const G = 95; // Real gravity at this scale is 98 units per second squared.
+const SPEED = { creep: 4.5, scurry: 20, sprint: 34, climb: 11, climbFast: 17 }, JUMP_V = 35, LEAP_MAX = 58, RADIUS = 0.42;
+const view = { yaw: 0, pitch: 0.4, dist: 9, distNow: 9, focus: SPAWN.clone().add(V(0, 1.2, 0)), shake: 0 };
+const camForward = () => V(-Math.sin(view.yaw), 0, -Math.cos(view.yaw)), camRight = () => V(Math.cos(view.yaw), 0, -Math.sin(view.yaw));
+const viewDir = () => V(-Math.sin(view.yaw) * Math.cos(view.pitch), -Math.sin(view.pitch), -Math.cos(view.yaw) * Math.cos(view.pitch));
+
+function land(point, normal, on, impact) {
+  const s = player; s.mode = 'ground'; s.p.copy(point); s.normal.copy(normal); s.on = on; s.leaping = s.rising = s.kicked = false; s.landed = 0;
+  anim.squashV += clamp(impact * 0.16, 0.5, 7); anim.phase = 0.5; s.v.y = 0; view.shake = clamp((impact - 34) * 0.01, 0, 0.25);
+  for (const f of anim.feet) { f.stance = false; f.from.copy(f.pos); }
+  if (on === feeder.plate) { feeder.rate.x += s.v.x * 0.0035; feeder.rate.z += s.v.z * 0.0035; }
+  if (impact > 6) tick(95, 0.09, clamp(impact * 0.004, 0.03, 0.2), 'sine', 0.45);
+}
+function takeOff(velocity) {
+  const s = player; if (s.on && s.mode === 'ground') velocity.addScaledVector(s.on.shift, 60);
+  if (s.mode === 'climb') { s.p.addScaledVector(s.normal, 0.5); s.noGrab = 0.28; }
+  s.mode = 'air'; s.v.copy(velocity); s.on = s.face = null; s.airTime = 0; s.coyote = s.jumpBuffer = s.windup = s.scramble = 0; s.rising = true;
+  const flat = V(velocity.x, 0, velocity.z); if (flat.lengthSq() > 9) s.fwd.copy(flat.normalize());
+  tick(260, 0.09, 0.06, 'sine', 1.9);
+}
+function grab(collider, hit, scramble) {
+  const s = player; s.mode = 'climb'; s.face = collider; s.p.copy(hit.point); s.normal.copy(hit.normal); s.on = null; s.scramble = scramble ? 0.7 : 0; s.leaping = s.rising = s.kicked = false; s.windup = 0;
+  const upward = V(0, 1, 0).addScaledVector(hit.normal, -hit.normal.y).normalize(); s.fwd.copy(upward); s.v.set(0, 0, 0); anim.squashV += 1.6; tick(420, 0.04, 0.05);
+}
+/** Height of a reachable ledge above a wall contact, or null. */
+function findLedge(collider, normal, reach) {
+  const s = player, inward = V(-normal.x, 0, -normal.z).normalize(), from = s.p.clone().addScaledVector(inward, RADIUS + 0.45); from.y = s.p.y + reach + 0.05;
+  const hit = raycast(from, DOWN, reach + 0.3); return hit && hit.collider === collider && hit.normal.y > 0.7 && hit.point.y > s.p.y - 0.2 ? hit.point.y : null;
+}
+
+/** Ballistic solution from the player to the aimed point. Prefers the lowest-energy arc that is clear. */
+function planLeap() {
+  const s = player, eye = camera.position.clone(), dir = viewDir(), skip = Math.max(0, s.p.clone().sub(eye).dot(dir) + 0.5);
+  const hit = raycast(eye.addScaledVector(dir, skip), dir, 90); const target = hit ? hit.point : eye.addScaledVector(dir, 35), wall = hit && hit.normal.y < 0.7;
+  if (wall && !hit.collider.climb) { // Snap a near miss on a wall to the edge above it.
+    const probe = target.clone().add(V(-hit.normal.x * 0.7, 6, -hit.normal.z * 0.7)), top = raycast(probe, DOWN, 6.2); if (top && top.normal.y > 0.7) target.copy(top.point);
+  }
+  const start = s.p.clone().addScaledVector(s.normal, s.mode === 'climb' ? 0.5 : 0.02), d = target.clone().sub(start), best = Math.sqrt((2 * d.length()) / G); let plan = null;
+  for (const k of [1, 1.12, 1.25, 1.4, 1.6]) {
+    const T = Math.max(best * k, 0.2), v = d.clone().divideScalar(T); v.y += 0.5 * G * T; const inRange = v.length() <= LEAP_MAX; if (!inRange) v.setLength(LEAP_MAX);
+    const points = []; let clear = true, end = null, at = start.clone(); const vel = v.clone(), h = 0.022;
+    for (let i = 0; i < 70 && !end; i++) {
+      const next = at.clone().addScaledVector(vel, h); next.y -= 0.5 * G * h * h; vel.y -= G * h;
+      const seg = next.clone().sub(at), len = seg.length(), block = raycast(at.clone().add(V(0, 0.15, 0)), seg.divideScalar(len), len);
+      if (block) { end = block; clear = block.point.distanceTo(target) < 1.1; } points.push(at); at = next;
+    }
+    const candidate = { v, points, end, target, ok: inRange && clear }; if (!plan || candidate.ok) plan = candidate; if (plan.ok || !inRange) break;
+  }
+  return plan;
+}
+
+function stepPlayer(dt) {
+  const s = player, wish = camForward().multiplyScalar(input.y).addScaledVector(camRight(), input.x), wishLen = Math.min(1, wish.length()); if (wishLen > 0.01) wish.normalize();
+  s.jumpBuffer = Math.max(0, s.jumpBuffer - dt); s.coyote = Math.max(0, s.coyote - dt); s.wallTime = Math.max(0, s.wallTime - dt); s.noGrab = Math.max(0, s.noGrab - dt); s.landed += dt;
+  if (s.on) s.p.add(s.on.shift);
+  const heading = Math.atan2(s.fwd.x, s.fwd.z);
+
+  if (input.aim && s.mode !== 'air' && !s.scramble) {
+    s.aim = planLeap(); s.aimTime += dt; s.v.set(0, 0, 0); s.windup = 0;
+    if (s.mode === 'ground') turnToward(V(s.aim.v.x, 0, s.aim.v.z), 11 * dt);
+  } else if (s.aim) {
+    const plan = s.aim, held = s.aimTime; s.aim = null; s.aimTime = 0;
+    if (held > 0.14 && s.mode !== 'air') { takeOff(plan.v.clone()); s.leaping = true; s.rising = false; }
+  }
+  if (s.mode === 'ground') stepGround(dt, wish, wishLen);
+  else if (s.mode === 'climb') stepClimb(dt);
+  else stepAir(dt, wish, wishLen);
+
+  const turned = Math.atan2(Math.sin(Math.atan2(s.fwd.x, s.fwd.z) - heading), Math.cos(Math.atan2(s.fwd.x, s.fwd.z) - heading));
+  s.turn = s.mode === 'climb' ? 0 : mix(s.turn, turned / dt, ease(20, dt)); s.speed = s.mode === 'air' ? 0 : s.v.length();
+  s.still = s.mode === 'ground' && s.speed < 0.7 ? s.still + dt : 0; if (s.still > 0.25) s.eat = Math.max(0, s.eat - dt);
+  s.up.lerp(s.mode === 'air' ? Y_AXIS : s.normal, ease(s.mode === 'air' ? 7 : 17, dt)).normalize();
+  if (s.p.y < -8) { s.p.copy(SPAWN); s.v.set(0, 0, 0); s.mode = 'air'; anim.tailReady = false; }
+}
+function turnToward(dir, maxAngle) {
+  const s = player; if (dir.lengthSq() < 1e-4) return; const now = Math.atan2(s.fwd.x, s.fwd.z), goal = Math.atan2(dir.x, dir.z);
+  const delta = Math.atan2(Math.sin(goal - now), Math.cos(goal - now)), next = now + clamp(delta, -maxAngle, maxAngle); s.fwd.set(Math.sin(next), 0, Math.cos(next));
+}
+/** Push the body sphere out of side walls. Returns the strongest wall contact. */
+function pushFromWalls(lift, stepHeight) {
+  const s = player; let wall = null;
+  for (const c of colliders) {
+    const center = s.p.clone(); center.y += lift; if (center.distanceToSquared(c.pos) > (c.bound + 1.5) ** 2) continue;
+    const hit = closest(c, center); if (hit.dist > RADIUS || Math.abs(hit.normal.y) > 0.6 || hit.point.y < s.p.y + stepHeight) continue;
+    const flat = V(hit.normal.x, 0, hit.normal.z).normalize(); s.p.addScaledVector(flat, RADIUS - hit.dist + 0.001);
+    const into = s.v.dot(flat); if (!wall || into < wall.into) wall = { collider: c, normal: flat, into, hit }; if (into < 0) s.v.addScaledVector(flat, -into);
+  }
+  return wall;
+}
+
+function stepGround(dt, wish, wishLen) {
+  const s = player, top = input.creep ? SPEED.creep : input.sprint ? SPEED.sprint : SPEED.scurry, goal = wish.clone().multiplyScalar(s.aim ? 0 : top * wishLen);
+  if (wishLen > 0.05 && !s.aim) turnToward(wish, 13 * dt);
+  // Velocity follows the body heading in part, so fast turns arc and do not slide.
+  if (goal.lengthSq() > 1) goal.copy(s.fwd).multiplyScalar(top * wishLen * Math.max(0.25, s.fwd.dot(wish)));
+  const flat = V(s.v.x, 0, s.v.z), change = goal.sub(flat), limit = (wishLen > 0.05 ? 150 : 190) * dt; if (change.length() > limit) change.setLength(limit); s.v.add(change); s.v.y = 0;
+  if (s.on?.narrow && wishLen < 2) { // Balance help: pull the feet toward the centre line of a pole or branch.
+    const axis = V(0, 1, 0).applyQuaternion(s.on.quat), rel = s.p.clone().sub(s.on.pos), across = rel.addScaledVector(axis, -rel.dot(axis)); across.y = 0;
+    const flatAxis = V(axis.x, 0, axis.z).normalize(), cross = wishLen > 0.05 ? 1 - Math.abs(wish.dot(flatAxis)) : 0; if (cross < 0.72) { s.p.addScaledVector(across, -ease(13, dt)); if (wishLen > 0.05) { const along = s.v.dot(flatAxis); s.v.lerp(flatAxis.multiplyScalar(along), ease(16, dt)); } }
+  }
+  s.p.x += s.v.x * dt; s.p.z += s.v.z * dt;
+  const wall = pushFromWalls(0.8, 0.62);
+  if (wall && wishLen > 0.1 && wish.dot(wall.normal) < -0.45) {
+    if (wall.collider.climb) { const hit = closest(wall.collider, s.p.clone().add(V(0, 0.7, 0))); return grab(wall.collider, hit, false); }
+    if (findLedge(wall.collider, wall.normal, 1.9) !== null) return grab(wall.collider, closest(wall.collider, s.p.clone().add(V(0, 0.2, 0))), true);
+  }
+  let ground = null;
+  for (const [x, z] of [[0, 0], [0.3, 0], [-0.3, 0], [0, 0.3], [0, -0.3]]) {
+    const hit = raycast(s.p.clone().add(V(x, 0.85, z)), DOWN, 1.45); if (hit && hit.normal.y > 0.55) { ground = hit; if (x || z) hit.edge = true; break; }
+  }
+  if (ground) {
+    const y = ground.edge ? Math.max(ground.point.y, s.p.y - 0.05) : ground.point.y; anim.stepLift -= clamp(y - s.p.y, -0.6, 0.7) * (Math.abs(y - s.p.y) > 0.2 ? 1 : 0);
+    s.p.y = y; s.normal.copy(ground.edge ? Y_AXIS : ground.normal); s.on = ground.collider; s.coyote = 0.11;
+  } else { s.mode = 'air'; s.on = null; s.airTime = 0; s.rising = false; }
+  if (s.jumpBuffer > 0 && !s.windup && !s.aim) { s.windup = 0.05; s.jumpBuffer = 0; } // A short crouch sells the push without visible lag.
+  if (s.windup > 0) { s.windup -= dt; if (s.windup <= 0 || s.mode === 'air') launchJump(wish, wishLen); }
+}
+function launchJump(wish, wishLen) {
+  const s = player, flat = V(s.v.x, 0, s.v.z); if (wishLen > 0.1) flat.lerp(wish.clone().multiplyScalar(Math.max(flat.length(), 13) * 1.06), 0.55);
+  takeOff(V(flat.x, JUMP_V + flat.length() * 0.06, flat.z));
+}
+
+function stepAir(dt, wish, wishLen) {
+  const s = player; s.airTime += dt;
+  if (s.jumpBuffer > 0 && s.coyote > 0 && !s.rising) return launchJump(wish, wishLen);
+  if (s.jumpBuffer > 0 && s.wallTime > 0 && !s.kicked) { // Wall kick, once for each flight
+    const kick = s.wallNormal.clone().multiplyScalar(19).addScaledVector(wish, 7); takeOff(V(kick.x, 33, kick.z)); s.kicked = true; s.wallTime = 0; anim.squashV += 1.5; return;
+  }
+  // A released jump key cuts the rise, which gives short hops.
+  if (s.rising && !input.jump && s.v.y > 15 && s.airTime > 0.03) s.v.y += (15 - s.v.y) * ease(22, dt); if (s.v.y < 0) s.rising = false;
+  const g = s.leaping || s.v.y > 3 ? G : G * 1.14; s.p.addScaledVector(s.v, dt); s.p.y -= 0.5 * g * dt * dt; s.v.y = Math.max(s.v.y - g * dt, -75);
+  if (wishLen > 0.05) {
+    const flat = V(s.v.x, 0, s.v.z), change = wish.clone().multiplyScalar(Math.max(flat.length(), 15) * wishLen).sub(flat), limit = (s.leaping ? 10 : 48) * dt; if (change.length() > limit) change.setLength(limit); s.v.add(change);
+    if (!s.leaping) turnToward(V(s.v.x, 0, s.v.z), 6 * dt);
+  }
+  if (s.v.y <= 0.5) {
+    for (const [x, z] of [[0, 0], [0.28, 0], [-0.28, 0], [0, 0.28], [0, -0.28]]) {
+      const hit = raycast(s.p.clone().add(V(x, 0.75, z)), DOWN, 0.76); if (!hit || hit.normal.y < 0.55) continue;
+      const point = s.p.clone(); point.y = hit.point.y; return land(point, x || z ? Y_AXIS : hit.normal, hit.collider, -s.v.y);
+    }
+  }
+  const head = raycast(s.p.clone().add(V(0, 0.5, 0)), Y_AXIS, 0.95); if (head && s.v.y > 0) { s.v.y = -1; s.leaping = false; }
+  const wall = pushFromWalls(0.6, -9);
+  if (wall && !s.noGrab) {
+    if (wall.collider.climb) return grab(wall.collider, closest(wall.collider, s.p.clone().add(V(0, 0.6, 0))), false);
+    if (s.v.y < 16 && wall.into < -0.5 && findLedge(wall.collider, wall.normal, 2.1) !== null) return grab(wall.collider, closest(wall.collider, s.p.clone().add(V(0, 0.3, 0))), true);
+    if (wall.into < -4) { s.wallTime = 0.17; s.wallNormal.copy(wall.normal); s.leaping = false; }
+  }
+}
+
+function stepClimb(dt) {
+  const s = player, n = s.normal, upward = V(0, 1, 0).addScaledVector(n, -n.y).normalize(); let right = V().crossVectors(upward, n); if (right.dot(camRight()) < -0.25) right.negate();
+  if (s.scramble) { s.scramble -= dt; if (s.scramble <= 0) { s.scramble = 0; s.mode = 'air'; s.noGrab = 0.2; s.p.addScaledVector(n, 0.45); return; } }
+  if (s.jumpBuffer > 0 && !s.scramble) {
+    const out = V(n.x, 0, n.z).normalize(), look = camForward(), dir = look.dot(out) > 0.1 ? look : out; takeOff(dir.multiplyScalar(19).addScaledVector(right, input.x * 8).add(V(0, 27, 0))); return;
+  }
+  const wish = s.scramble ? upward.clone() : upward.clone().multiplyScalar(input.y).addScaledVector(right, input.x); if (wish.length() > 1) wish.normalize(); if (s.aim) wish.set(0, 0, 0);
+  s.v.lerp(wish.clone().multiplyScalar(s.scramble ? 15 : input.sprint ? SPEED.climbFast : input.creep ? SPEED.creep : SPEED.climb), ease(18, dt));
+  if (wish.lengthSq() > 0.04) { const d = wish.normalize(); if (s.fwd.dot(d) < -0.95) s.fwd.addScaledVector(right, 0.12); s.fwd.lerp(d, ease(11, dt)).normalize(); }
+  s.p.addScaledVector(s.v, dt);
+  // Re-project onto the collider. Its rounded nearest-point normal carries the squirrel around corners and over the rim.
+  const hit = closest(s.face, s.p.clone().addScaledVector(n, 0.45)); s.p.copy(hit.point); s.normal.copy(hit.normal); s.fwd.addScaledVector(hit.normal, -s.fwd.dot(hit.normal)).normalize();
+  if (hit.normal.y > 0.62) {
+    const inward = V(-n.x, 0, -n.z); if (inward.lengthSq() < 1e-4) inward.copy(s.fwd); inward.y = 0; inward.normalize(); s.p.addScaledVector(inward, 0.35); s.fwd.copy(inward); s.mode = 'ground'; s.normal.copy(Y_AXIS); s.on = s.face; s.scramble = 0; s.v.copy(inward).multiplyScalar(7); return;
+  }
+  const floor = raycast(s.p.clone().addScaledVector(hit.normal, 0.5).add(V(0, 0.3, 0)), DOWN, 0.55);
+  if (floor && s.v.y < -0.5 && floor.normal.y > 0.7) { s.p.copy(floor.point); s.mode = 'ground'; s.fwd.set(hit.normal.x, 0, hit.normal.z).normalize(); s.normal.copy(Y_AXIS); s.on = floor.collider; }
+}
+
+// ───────────────────────── Aim arc and landing marker ─────────────────────────
+const arcDots = new THREE.InstancedMesh(new THREE.SphereGeometry(0.1, 10, 8), new THREE.MeshBasicMaterial({ color: 0xfff1cf, fog: false }), 70); arcDots.frustumCulled = false; scene.add(arcDots);
+const ring = new THREE.Mesh(new THREE.RingGeometry(0.5, 0.68, 40), new THREE.MeshBasicMaterial({ color: 0xfff1cf, side: THREE.DoubleSide, transparent: true, opacity: 0.95, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4 })); scene.add(ring);
+const blobTex = paint(64, 64, (g) => { const r = g.createRadialGradient(32, 32, 2, 32, 32, 32); r.addColorStop(0, 'rgba(20,8,0,.85)'); r.addColorStop(1, 'rgba(20,8,0,0)'); g.fillStyle = r; g.fillRect(0, 0, 64, 64); }, false);
+const blob = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: blobTex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -3 })); scene.add(blob);
+function drawGuides() {
+  const s = player, plan = s.aim, m = new THREE.Matrix4(); arcDots.visible = ring.visible = !!plan;
+  if (plan) {
+    const color = plan.ok ? 0xfff1cf : 0xff6a3c; arcDots.material.color.set(color); ring.material.color.set(color); arcDots.count = Math.max(0, plan.points.length - 1);
+    plan.points.slice(1).forEach((p, i) => { const k = 1 - 0.5 * (i / plan.points.length); arcDots.setMatrixAt(i, m.makeScale(k, k, k).setPosition(p)); }); arcDots.instanceMatrix.needsUpdate = true;
+    ring.visible = !!plan.end; if (plan.end) { ring.position.copy(plan.end.point).addScaledVector(plan.end.normal, 0.03); ring.quaternion.setFromUnitVectors(Z_AXIS, plan.end.normal); }
+  }
+  // The soft shadow stays under the squirrel, so the player can judge a landing.
+  const up = s.mode === 'climb' ? s.normal : Y_AXIS, under = raycast(s.p.clone().addScaledVector(up, 0.6), up.clone().negate(), 45); blob.visible = !!under;
+  if (under) { const h = under.t - 0.6, k = 1 / (1 + h * 0.09); blob.position.copy(under.point).addScaledVector(under.normal, 0.02); blob.quaternion.copy(aimQuat(under.normal, s.fwd)); blob.scale.set(1.35 + h * 0.03, 2.3 + h * 0.02, 1); blob.material.opacity = 0.62 * k; }
+}
+
+// ───────────────────────── Camera ─────────────────────────
+function updateCamera(dt) {
+  const s = player, goal = s.p.clone().addScaledVector(s.up, 1.15), aimK = s.aim ? 1 : 0;
+  if (!s.aim && s.mode === 'ground' && s.speed > 8 && performance.now() - lastLook > 1800) { // Slow auto-follow for keyboard-only play
+    const heading = Math.atan2(-s.fwd.x, -s.fwd.z), d = Math.atan2(Math.sin(heading - view.yaw), Math.cos(heading - view.yaw)); if (Math.abs(d) < 2.3) view.yaw += d * ease(0.9, dt);
+  }
+  view.focus.x += (goal.x - view.focus.x) * ease(17, dt); view.focus.z += (goal.z - view.focus.z) * ease(17, dt); view.focus.y += (goal.y - view.focus.y) * ease(s.mode === 'air' ? 8 : 11, dt);
+  const back = viewDir().negate(), shoulder = camRight().multiplyScalar(aimK * 1.1), from = view.focus.clone().add(shoulder).add(V(0, aimK * 0.8, 0)), want = view.dist * (s.aim ? 0.8 : 1);
+  const hit = raycast(from, back, want + 0.6, (c) => c.camera !== false); let dist = hit ? Math.max(1.2, hit.t - 0.6) : want;
+  for (const [axis, bound] of [['x', ROOM.x - 0.8], ['z', ROOM.z - 0.8]]) { const d = back[axis]; if (Math.abs(d) > 1e-4) { const t = (Math.sign(d) * bound - from[axis]) / d; if (t > 0) dist = Math.min(dist, t); } }
+  if (back.y < 0) dist = Math.min(dist, Math.max(1, (0.35 - from.y) / back.y)); if (back.y > 0) dist = Math.min(dist, (ROOM.h - 1 - from.y) / back.y);
+  view.distNow += (dist - view.distNow) * ease(dist < view.distNow ? 30 : 6, dt); view.shake *= Math.exp(-9 * dt);
+  camera.position.copy(from).addScaledVector(back, view.distNow); camera.position.y += Math.sin(anim.time * 70) * view.shake; camera.lookAt(from);
+  const fov = 55 + smooth(18, 36, Math.hypot(s.v.x, s.v.z)) * (calmMotion ? 0 : 7) - aimK * 3; camera.fov += (fov - camera.fov) * ease(6, dt); camera.updateProjectionMatrix();
+  for (const m of squirrelMeshes) m.visible = view.distNow > 1.6;
+  sun.target.position.set(Math.round(s.p.x), Math.round(s.p.y), Math.round(s.p.z)); sun.position.copy(sun.target.position).addScaledVector(SUN_DIR, 70);
+}
+
+// ───────────────────────── Input ─────────────────────────
+const calmMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const keys = new Set(), stick = { id: null, x: 0, y: 0, ox: 0, oy: 0 }, buttons = { jump: false, aim: false };
+let lastLook = -1e9, playing = false, slow = 1;
+const MOVE_KEYS = ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+function look(dx, dy) { view.yaw -= dx * 0.0028; view.pitch = clamp(view.pitch + dy * 0.0024, -0.75, 1.35); lastLook = performance.now(); }
+function pressJump() { player.jumpBuffer = 0.13; }
+addEventListener('keydown', (e) => {
+  if (!playing) return; if (MOVE_KEYS.includes(e.code)) e.preventDefault(); if (e.repeat) return; keys.add(e.code);
+  if (e.code === 'Space') pressJump(); if (e.code === 'KeyT') { slow = slow === 1 ? 0.22 : 1; say(slow === 1 ? 'Normal speed' : 'Slow motion. Press T for normal speed', 2.5); }
+  if (e.code === 'KeyM') { sound.on = !sound.on; say(sound.on ? 'Sound on' : 'Sound off', 1.5); } if (e.code === 'KeyR') restart();
+});
+addEventListener('keyup', (e) => keys.delete(e.code)); addEventListener('blur', () => { keys.clear(); buttons.aim = buttons.jump = false; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+const lock = () => { try { canvas.requestPointerLock()?.catch?.(() => {}); } catch { /* Drag to look still works without pointer lock. */ } };
+canvas.addEventListener('pointerdown', (e) => {
+  if (!playing) return; canvas.focus();
+  if (e.pointerType === 'touch') { if (stick.id === null && e.clientX < innerWidth * 0.45) Object.assign(stick, { id: e.pointerId, ox: e.clientX, oy: e.clientY, x: 0, y: 0 }); }
+  else { if (e.button === 2) buttons.aim = true; if (!document.pointerLockElement) lock(); }
+  try { canvas.setPointerCapture(e.pointerId); } catch { /* Capture is not available while the pointer is locked. */ }
+});
+addEventListener('pointermove', (e) => {
+  if (!playing) return;
+  if (e.pointerId === stick.id) { const dx = e.clientX - stick.ox, dy = e.clientY - stick.oy, k = Math.max(52, Math.hypot(dx, dy)); stick.x = dx / k; stick.y = -dy / k; return; }
+  if (document.pointerLockElement === canvas) look(e.movementX, e.movementY); else if (e.buttons && e.target === canvas) look(e.movementX * 1.5, e.movementY * 1.5);
+});
+const release = (e) => { if (e.pointerId === stick.id) Object.assign(stick, { id: null, x: 0, y: 0 }); else if (e.pointerType !== 'touch' && (e.button === 2 || e.type === 'pointercancel')) buttons.aim = false; };
+addEventListener('pointerup', release); addEventListener('pointercancel', release);
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); view.dist = clamp(view.dist * Math.exp(e.deltaY * 0.001), 4, 20); }, { passive: false });
+for (const [id, key] of [['bJump', 'jump'], ['bAim', 'aim']]) { const b = document.getElementById(id); b.addEventListener('pointerdown', (e) => { e.preventDefault(); buttons[key] = true; if (key === 'jump') pressJump(); }); for (const t of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(t, () => { buttons[key] = false; }); }
+function readInput(dt) {
+  const on = (...codes) => (codes.some((c) => keys.has(c)) ? 1 : 0), turn = on('KeyQ') - on('KeyE'); if (turn) { view.yaw += turn * 2.4 * dt; lastLook = performance.now(); }
+  input.x = clamp(on('KeyD', 'ArrowRight') - on('KeyA', 'ArrowLeft') + stick.x, -1, 1); input.y = clamp(on('KeyW', 'ArrowUp') - on('KeyS', 'ArrowDown') + stick.y, -1, 1);
+  input.sprint = !!on('ShiftLeft', 'ShiftRight') || Math.hypot(stick.x, stick.y) > 0.97; input.creep = !!on('KeyC'); input.jump = !!on('Space') || buttons.jump; input.aim = !!on('KeyF') || buttons.aim;
+}
+
+// ───────────────────────── Acorns, messages, loop ─────────────────────────
+const el = (id) => document.getElementById(id); let hintTime = 0;
+function say(text, seconds) { el('hint').textContent = text; el('hint').style.opacity = 1; hintTime = seconds; }
+function showCount() { el('count').textContent = `${acorns.filter((a) => a.taken).length} of ${acorns.length} acorns`; }
+function restart() {
+  Object.assign(player, { mode: 'air', on: null, face: null, scramble: 0, aim: null, aimTime: 0, eat: 0, windup: 0 }); player.p.copy(SPAWN); player.v.set(0, 0, 0); player.fwd.set(0, 0, -1); player.normal.copy(Y_AXIS); player.up.copy(Y_AXIS);
+  for (const a of acorns) { a.taken = false; a.mesh.visible = true; } for (const f of anim.feet) f.pos.copy(SPAWN); anim.tailReady = false; view.yaw = 0; view.pitch = 0.4; showCount();
+}
+function updateAcorns(t) {
+  for (const a of acorns) {
+    if (a.taken) continue; a.mesh.position.copy(a.home).add(V(0, Math.sin(t * 2.2 + a.home.x) * 0.12, 0)); if (a.onFeeder) a.mesh.position.add(feeder.group.position); a.mesh.rotation.y = t * 1.3;
+    if (a.mesh.position.distanceTo(player.p.clone().add(V(0, 0.7, 0))) > 1.35) continue;
+    a.taken = true; a.mesh.visible = false; player.eat = 6; tick(620, 0.12, 0.09, 'sine', 1.5); setTimeout(() => tick(930, 0.16, 0.08, 'sine', 1.2), 80); showCount();
+    const left = acorns.filter((q) => !q.taken).length; say(left ? 'Acorn found. Stand still to eat it' : 'You found every acorn. Press R to play again', 3.5);
+  }
+}
+/** Advance the whole game by one frame. Physics uses small fixed-size slices. */
+function advance(dt) {
+  const n = Math.max(1, Math.ceil(dt / (1 / 120))), h = dt / n;
+  for (let i = 0; i < n; i++) { stepFeeder(h, player.on === feeder.plate, player.p); stepPlayer(h); }
+  anim.stepLift *= Math.exp(-16 * dt); animate(dt); updateAcorns(anim.time); updateCamera(dt); drawGuides(); dust.position.y = Math.sin(anim.time * 0.12) * 1.5; dust.position.x = Math.sin(anim.time * 0.07) * 2;
+}
+function resize() { const w = innerWidth, h = innerHeight; if (!w || !h) return; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+let last = performance.now(), manual = false;
+// Quality steps for slow GPUs: fewer pixels first, then every second fur shell.
+const quality = { level: 0, average: 12, settle: 4 };
+function watchFrameTime(ms) {
+  quality.average = mix(quality.average, Math.min(ms, 100), 0.03); quality.settle -= ms / 1000;
+  if (quality.settle > 0 || quality.average < 24 || quality.level >= 3 || document.hidden) return;
+  quality.level++; quality.settle = 3; quality.average = 12;
+  if (quality.level < 3) renderer.setPixelRatio([2, 1.4, 1][quality.level] < devicePixelRatio ? [2, 1.4, 1][quality.level] : devicePixelRatio);
+  else shells.forEach((m, i) => { if (i % 2) { scene.remove(m); squirrelMeshes.splice(squirrelMeshes.indexOf(m), 1); } });
+  resize();
+}
+function frame(now) {
+  requestAnimationFrame(frame); const real = Math.min((now - last) / 1000, 0.05); last = now; if (manual || real <= 0) return;
+  if (playing) watchFrameTime(real * 1000);
+  if (playing) readInput(real);
+  else { view.yaw = Math.PI * 0.8 + Math.sin(now * 0.00022) * 0.5; view.pitch = 0.12; view.dist = 5.4; }
+  advance(real * slow); if (hintTime > 0 && (hintTime -= real) <= 0) el('hint').style.opacity = 0;
+  if (playing) { el('gait').textContent = anim.gait; el('cross').style.opacity = player.aim ? 1 : 0; }
+  if (!playing) camera.setViewOffset(innerWidth, innerHeight, innerWidth > 700 ? -innerWidth * 0.17 : 0, innerWidth > 700 ? 0 : innerHeight * 0.2, innerWidth, innerHeight); renderer.render(scene, camera);
+}
+for (const f of anim.feet) f.pos.copy(SPAWN);
+showCount(); requestAnimationFrame(frame);
+el('msg').textContent = 'Run, climb and leap around a sunlit loft. Find the acorns, and reach the swinging bird feeder.'; el('play').hidden = false; el('play').focus();
+el('play').addEventListener('click', () => {
+  playing = true; el('start').hidden = true; el('hud').hidden = false; camera.clearViewOffset(); view.yaw = 0; view.pitch = 0.4; view.dist = 9; canvas.focus(); if (matchMedia('(pointer:fine)').matches) lock();
+  try { sound.ctx ??= new AudioContext(); sound.ctx.resume(); } catch { sound.on = false; }
+  say(matchMedia('(pointer:coarse)').matches ? 'Drag on the left to move, on the right to look' : 'Move with WASD, jump with Space, hold the right mouse button or F to aim a leap', 7);
+});
+// Test hook: lets a script set input and step the game without real time.
+window.squirrelLab = { player, anim, view, input, camera, scene, renderer, feeder, acorns, colliders, V, advance, restart, hold: (on) => { manual = on; }, draw: () => renderer.render(scene, camera) };
+</script>
+<script>
+addEventListener('error', () => { const m = document.getElementById('msg'); if (m && document.getElementById('play').hidden) m.textContent = 'The 3D view did not start. Check the network connection and WebGL support, then reload the page.'; }, true);
+</script>
+</body>
+</html>
