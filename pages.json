@@ -5,5 +5,12 @@
     "description": "A 3D game where you run, climb and leap around a sunlit loft as a squirrel collecting acorns.",
     "thumb": "thumbs/squirrel/playground.png",
     "added": "2026-12-25"
+  },
+  {
+    "path": "pages/minibike/index.html",
+    "title": "Minibike Menace",
+    "description": "A 3D game where you tear around a real Midwestern neighborhood on a minibike, jumping ravines and dodging dogs, neighbors and the police.",
+    "thumb": "thumbs/minibike.png",
+    "added": "2026-12-25"
   }
 ]
